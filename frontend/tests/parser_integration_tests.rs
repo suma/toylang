@@ -1258,3 +1258,123 @@ mod soa_layout_modifier {
         assert!(soa.substitute_generics(&subst).is_soa());
     }
 }
+
+/// SMT §12: `forall` / `exists` and loop `invariant` are contextual and
+/// desugar in the parser.
+mod quantifier_and_invariant_tests {
+    use super::helpers::parse_and_type_check;
+    use frontend::ParserWithInterner;
+
+    #[test]
+    fn quantifiers_and_invariants_type_check() {
+        let src = r#"
+fn f(n: u64) -> bool
+    requires forall i in 0u64..n { i < 100u64 }
+    ensures result == exists j in 0u64 to n { j == 3u64 }
+{
+    var i = 0u64
+    while i < n invariant i <= n invariant forall k in 0u64..i { k < n } {
+        i = i + 1u64
+    }
+    exists j in 0u64..n { j == 3u64 }
+}
+fn main() -> u64 { 0u64 }
+"#;
+        parse_and_type_check(src).unwrap();
+    }
+
+    /// Only a keyword when a name and `in` follow.
+    #[test]
+    fn the_words_stay_usable_as_names() {
+        let src = r#"
+fn main() -> u64 {
+    val forall = 1u64
+    val exists = 2u64
+    val invariant = 3u64
+    forall + exists + invariant
+}
+"#;
+        parse_and_type_check(src).unwrap();
+    }
+
+    #[test]
+    fn a_for_loop_cannot_carry_an_invariant() {
+        let src = "fn main() -> u64 {\n    for i in 0u64..3u64 invariant i < 3u64 { }\n    0u64\n}\n";
+        let mut parser = ParserWithInterner::new(src);
+        let result = parser.parse_program();
+        let text = format!("{result:?} {:?}", parser.errors);
+        assert!(text.contains("write the loop as `while`"), "{text}");
+    }
+
+    #[test]
+    fn a_quantifier_ranges_over_integers() {
+        let src = "fn f(v: u64) -> bool { forall i in v { true } }\nfn main() -> u64 { 0u64 }\n";
+        let mut parser = ParserWithInterner::new(src);
+        let result = parser.parse_program();
+        let text = format!("{result:?} {:?}", parser.errors);
+        assert!(text.contains("a quantifier ranges over integers"), "{text}");
+    }
+}
+
+/// SMT §13.1: `verify "name" { }` blocks.
+mod verify_block_tests {
+    use super::helpers::parse_and_type_check;
+    use frontend::ParserWithInterner;
+
+    #[test]
+    fn a_verify_block_is_a_test_with_typed_any() {
+        let src = r#"
+verify "sums commute" {
+    val a: u32 = any()
+    val b: u32 = any()
+    val flag: bool = any()
+    assume(a < 100u32)
+    assert(a + b == b + a, "commute")
+    assert(flag || !flag, "excluded middle")
+}
+fn main() -> u64 { 0u64 }
+"#;
+        let mut parser = ParserWithInterner::new(src);
+        let program = parser.parse_program().unwrap();
+        assert_eq!(program.tests.len(), 1);
+        assert_eq!(program.tests[0].name, "sums commute");
+        parse_and_type_check(src).unwrap_or_else(|e| {
+            // The `__verify_*` helpers live in the stdlib, which this
+            // parser-only check does not load; anything else is a bug.
+            assert!(e.contains("__verify_"), "{e}");
+        });
+    }
+
+    #[test]
+    fn any_needs_a_typed_binding() {
+        let src = "verify \"x\" {\n    assert(any() == 1u64, \"one\")\n}\nfn main() -> u64 { 0u64 }\n";
+        let mut parser = ParserWithInterner::new(src);
+        let result = parser.parse_program();
+        let text = format!("{result:?} {:?}", parser.errors);
+        assert!(text.contains("write `val x: u64 = any()`"), "{text}");
+    }
+
+    #[test]
+    fn any_of_a_struct_is_refused() {
+        let src = "struct P { x: u64 }\nverify \"x\" {\n    val p: P = any()\n}\nfn main() -> u64 { 0u64 }\n";
+        let mut parser = ParserWithInterner::new(src);
+        let result = parser.parse_program();
+        let text = format!("{result:?} {:?}", parser.errors);
+        assert!(text.contains("`any()` makes integers and `bool`"), "{text}");
+    }
+
+    /// Outside a `verify` block the words mean nothing special.
+    #[test]
+    fn any_and_assume_are_ordinary_names_elsewhere() {
+        let src = r#"
+fn any() -> u64 { 3u64 }
+fn assume(x: bool) -> bool { x }
+fn verify(n: u64) -> u64 { n }
+fn main() -> u64 {
+    val ok = assume(true)
+    any() + verify(1u64)
+}
+"#;
+        parse_and_type_check(src).unwrap();
+    }
+}

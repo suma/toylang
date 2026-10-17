@@ -1268,3 +1268,70 @@ fn a_broken_postcondition_on_a_field_says_so() {
     "#;
     assert_diagnostic_consistent(src, "ensures_compound_result_violated");
 }
+
+// --- SMT §12: quantifiers and loop invariants ----------------------
+//
+// Both are parser desugars (a loop with a hidden flag; `__invariant(I)
+// && cond` at the loop head), so the lanes have to agree on them the
+// way they agree on any loop and `&&`.
+
+/// `forall` / `exists` over a half-open range (`..` and `to`), an empty
+/// range (vacuously true / false), and a loop `invariant` that holds.
+#[test]
+fn quantifiers_and_invariants_agree() {
+    let src = r#"
+        fn all_below(x: u64) -> bool { forall i in 0u64..4u64 { i < x } }
+        fn has_square(n: u64) -> bool { exists k in 0u64 to 10u64 { k * k == n } }
+        fn sum_to(n: u64) -> u64
+            requires n < 1000u64
+            ensures result == n * (n + 1u64) / 2u64
+        {
+            var s = 0u64
+            var i = 0u64
+            while i <= n invariant 2u64 * s + i == i * i invariant i <= n + 1u64 {
+                s = s + i
+                i = i + 1u64
+            }
+            s
+        }
+        fn main() -> u64 {
+            val forall = 7u64
+            println(all_below(4u64))
+            println(all_below(3u64))
+            println(has_square(49u64))
+            println(has_square(50u64))
+            println(forall i in 5i64..5i64 { false })
+            println(exists i in 5i64..5i64 { true })
+            println(sum_to(10u64))
+            forall
+        }
+    "#;
+    assert_stdout_consistent(src, "smt_quantifiers");
+}
+
+/// A loop `invariant` that is false stops every lane with the same
+/// sentence. `i <= n` is false on the way out (i == n + 1), which a
+/// check inside the body would never see: the head is checked each
+/// time the loop decides whether to go round again.
+#[test]
+fn a_false_invariant_stops_every_lane_the_same_way() {
+    let src = r#"
+        fn count(n: u64) -> u64 {
+            var i = 0u64
+            while i <= n invariant i <= n {
+                i = i + 1u64
+            }
+            i
+        }
+        fn main() -> u64 { count(3u64) }
+    "#;
+    let sentence = "Contract violation: loop `invariant` evaluated to false";
+    let tree = tree_walker_error(src);
+    assert!(tree.contains(sentence), "tree-walker: {tree}");
+    let vm = interpreter_error(src);
+    assert!(vm.contains(sentence), "IR VM: {vm}");
+    if let Some((code, _, stderr)) = compiled_run_streams(src, "smt_invariant_false") {
+        assert_ne!(code, 0, "AOT should stop");
+        assert!(stderr.contains(sentence), "AOT: {stderr}");
+    }
+}

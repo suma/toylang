@@ -90,7 +90,9 @@ bool  str  ptr  usize  dict
 `test` is **contextual**, not reserved: `test "name" { ... }` at the
 top level declares a test block (see [Test blocks](#test-blocks)),
 while `fn test(...)` and `val test = ...` keep working as ordinary
-identifiers.
+identifiers. `verify` is contextual the same way (see
+[Verify blocks](#verify-blocks)), and so are `any` and `assume`, which
+mean something only inside a `verify` block.
 
 `unsafe` and `never_allocates` are **contextual** the same way: they
 are modifiers only immediately before `fn` (in either order, and
@@ -6295,6 +6297,56 @@ with `EXHAUSTED`, which is neither a pass nor a failure: add a
 counts iterations rather than elapsed time, so `--seed=N` replays to
 the same verdict on any machine.
 
+### Verify blocks
+
+A `verify "name" { ... }` block states a property for **every** value
+of some inputs:
+
+```rust
+fn mid(a: u64, b: u64) -> u64 { a + (b - a) / 2u64 }
+
+verify "mid stays between its bounds" {
+    val a: u64 = any()
+    val b: u64 = any()
+    assume(a <= b)
+    val m = mid(a, b)
+    assert(a <= m && m <= b, "mid out of range")
+}
+```
+
+- `val x: T = any()` is "some value of `T`". `T` is an integer type
+  (`u8`..`u64`, `i8`..`i64`) or `bool`; the type comes from the
+  binding, so `any()` anywhere else (an argument, an expression) is a
+  parse error asking for one. Other values are built from these.
+- `assume(c)` keeps only the inputs for which `c` holds.
+- The rest of the body is ordinary code; `assert` / `assert_eq` state
+  the property.
+- Outside a `verify` block, `any` and `assume` are ordinary names.
+
+A verify block **runs** as a test. `toy test` executes the body 100
+times: each `any()` draws a value, and a draw lands on the type's
+limits (0, 1, the maximum; for signed types also -1, the minimum and
+small negatives) as well as on uniform values, because that is where
+code breaks. An `assume` that fails moves on to the next trial. The
+draws are seeded from the block's name, so a run is reproducible, and
+the verdict is the same on every backend. The parser lowers the block
+to a test whose body is
+
+```text
+__verify_seed(<hash of the name>)
+@__verify_trial: for __verify_trial in 0u64..100u64 { BODY }
+```
+
+with `val x: u64 = any()` calling `__verify_any_u64()` and `assume(c)`
+becoming `if c { } else { continue @__verify_trial }`; the helpers are
+in `core/std/testing.t`. The backends see an ordinary test.
+
+`toy verify` reads the same block as a statement about all inputs: each
+`any()` is a free value, the functions the body calls are followed into
+(their `requires` become conditions the call must meet), and every
+`assert` is either proved or answered with the values that break it,
+replayed to confirm. See `design-docs/SMT.md`.
+
 ---
 
 ## Design by Contract
@@ -6619,12 +6671,89 @@ point knows whether the call is reached. In a position that *forces* a
 value — a `const` initialiser — the same failure is an error
 (`E0017`).
 
+### Quantifiers and loop invariants
+
+Two forms let a contract say more than one comparison can, and both
+**run**: a contract that cannot be executed cannot be tested, so these
+are written as ordinary code underneath.
+
+**`forall` / `exists`** quantify over an integer range:
+
+```rust
+fn sorted(a: [i64; 8]) -> bool {
+    forall i in 1u64..8u64 { a[i - 1u64] <= a[i] }
+}
+
+fn has_square(n: u64) -> bool {
+    exists k in 0u64 to 10u64 { k * k == n }
+}
+```
+
+- The range is half-open, as in `for` (`..` and `to` alike), and must
+  be an integer range: there is no unbounded quantifier, because it
+  could not be evaluated.
+- The body is a block producing `bool`. `forall` over an empty range
+  is `true`, `exists` is `false`; both stop at the first element that
+  decides the answer.
+- They are expressions and may appear anywhere a `bool` may, not only
+  in contracts.
+- `forall` and `exists` are contextual: they are keywords only when a
+  name and `in` follow, so `val forall = 1u64` is still a binding.
+- The parser desugars a quantifier into the loop that computes it (a
+  hidden `var` flag, a `for` and a `break`), so the backends see no
+  new construct.
+
+**`invariant`** states what holds every time a `while` loop decides
+whether to go round again:
+
+```rust
+fn sum_to(n: u64) -> u64
+    requires n < 1000u64
+    ensures result == n * (n + 1u64) / 2u64
+{
+    var s = 0u64
+    var i = 0u64
+    while i <= n invariant 2u64 * s + i == i * i invariant i <= n + 1u64 {
+        s = s + i
+        i = i + 1u64
+    }
+    s
+}
+```
+
+- Clauses follow the condition, each introduced by `invariant`, and
+  are AND-composed.
+- They are checked **at the loop head**: before the first iteration,
+  after every iteration (including one left by `continue`), and on the
+  final check that ends the loop. So when the loop ends by its
+  condition, the invariant holds and the condition is false — which is
+  what makes an invariant useful for proving the code after the loop.
+  A `break` leaves without the check.
+- A false invariant stops the program with
+  `Contract violation: loop `invariant` evaluated to false`, located at
+  the clause.
+- `invariant` is a contract: `--release` drops it (it is not even
+  evaluated), and under `INTERPRETER_CONTRACTS` it follows `ensures`.
+- Only `while` takes one. A `for` loop has no head the parser could put
+  the check in; write it as `while` (`var i = start` ...
+  `while i < end invariant .. { .. i = i + 1u64 }`). `invariant` on a
+  `for` is a parse error saying so.
+- `invariant` is contextual too (`val invariant = 3u64` is a binding).
+- The parser rewrites the head to `__invariant(I1) && ... && cond`,
+  where the internal builtin is `true` or a stop; the backends see an
+  ordinary `&&`.
+
+`toy verify` reads both: a quantifier becomes an SMT quantifier, and a
+loop with an invariant is reasoned about by induction (it holds on
+entry, it is kept by an arbitrary iteration, and afterwards it holds
+with the condition false). See `design-docs/SMT.md`.
+
 ### Runtime gating
 
 The `INTERPRETER_CONTRACTS` environment variable selects which clauses
 run (the equivalent of D's `-release`):
 
-| Value (case-insensitive) | `requires` | `ensures` |
+| Value (case-insensitive) | `requires` | `ensures` / loop `invariant` |
 |---|---|---|
 | `all` (default; also unset, `on`, `1`, `true`) | evaluated | evaluated |
 | `pre` | evaluated | skipped |
@@ -6651,9 +6780,12 @@ is the only way to run the checks the setting actually asked for.
 
 - Named-tuple returns (`-> (q: i64, r: i64)`) for binding result
   components
-- `invariant` clauses on `impl` blocks
-- Static verification beyond runtime checking, other than
-  `never_allocates` (above).
+- `invariant` clauses on `impl` blocks (type invariants), and on `for`
+  loops
+- Static verification is a tool, not a language rule: `toy verify`
+  searches for inputs that break a trap, an `assert`, an `ensures` or a
+  loop `invariant`, and proves the ones it can (`design-docs/SMT.md`).
+  Whether a program compiles never depends on it.
 
 ---
 

@@ -227,6 +227,18 @@ pub struct DeclarationSpan {
     pub name: Option<String>,
 }
 
+/// SMT §13.1: the loop label a `verify` block's trials run under; an
+/// `assume` that fails continues it.
+pub const VERIFY_TRIAL_LABEL: &str = "__verify_trial";
+/// SMT §13.1: `val x: u8 = any()` calls `__verify_any_u8()`.
+pub const VERIFY_ANY_PREFIX: &str = "__verify_any_";
+/// SMT §13.1: the generated function of `verify "name" { }` is
+/// `__test_verify_N` -- a test (so `toy test` runs it), told apart by
+/// the prefix.
+pub const VERIFY_FUNCTION_PREFIX: &str = "__test_verify_";
+/// Trials `toy test` runs a `verify` block for.
+pub const VERIFY_TRIALS: u64 = 100;
+
 /// A `test "name" { ... }` block, paired with the synthesized function
 /// that holds its body.
 #[derive(Debug, PartialEq, Clone)]

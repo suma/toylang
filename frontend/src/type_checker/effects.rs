@@ -431,6 +431,7 @@ pub fn builtin_effect(func: &BuiltinFunction) -> (EffectSet, &'static str) {
 
         Panic => (EffectSet::of(&[Effect::Panic]), "panic"),
         Assert => (EffectSet::of(&[Effect::Panic]), "assert"),
+        LoopInvariant => (EffectSet::of(&[Effect::Panic]), "invariant"),
 
         // Pure: arithmetic helpers, `__builtin_sizeof` (folded during
         // lowering anyway), string length and formatting.

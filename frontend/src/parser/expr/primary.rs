@@ -324,6 +324,22 @@ fn parse_primary_impl(parser: &mut Parser) -> ParserResult<ExprRef> {
     {
         return parse_spawn(parser);
     }
+    // SMT §13.1: inside a `verify` block, `any()` and `assume(c)`.
+    if parser.in_verify_block
+        && matches!(parser.peek(), Some(Kind::Identifier(s)) if s == "any" || s == "assume")
+        && matches!(parser.peek_n(1), Some(Kind::ParenOpen))
+    {
+        return parse_verify_builtin(parser);
+    }
+    // SMT §12: `forall i in a..b { e }` / `exists ...`. Contextual: only
+    // a keyword when a name and `in` follow, so `val forall = 1u64`
+    // keeps working.
+    if matches!(parser.peek(), Some(Kind::Identifier(s)) if s == "forall" || s == "exists")
+        && matches!(parser.peek_n(1), Some(Kind::Identifier(_)))
+        && matches!(parser.peek_n(2), Some(Kind::In))
+    {
+        return parse_quantifier(parser);
+    }
     match parser.peek() {
         Some(Kind::ParenOpen) => parse_tuple_or_grouped_expr(parser),
         Some(ref kind) if kind.is_keyword() && !matches!(kind, Kind::True | Kind::False | Kind::Null | Kind::If | Kind::Dict | Kind::Self_ | Kind::With | Kind::Ambient | Kind::Match | Kind::Loop) => {
@@ -1142,4 +1158,124 @@ fn parse_struct_literal_fields_impl(parser: &mut Parser, mut fields: Vec<(Defaul
             }
         }
     }
+}
+
+/// SMT §12: a quantifier over an integer range, desugared to the loop
+/// that computes it, so every engine runs it as written:
+///
+/// ```text
+/// forall i in LO..HI { BODY }      exists i in LO..HI { BODY }
+///
+/// {                                {
+///     var __forall_N = true            var __exists_N = false
+///     for i in LO..HI {                for i in LO..HI {
+///         if BODY { } else {               if BODY {
+///             __forall_N = false               __exists_N = true
+///             break                            break
+///         }                                } else { }
+///     }                                }
+///     __forall_N                       __exists_N
+/// }                                }
+/// ```
+///
+/// The range is half-open like `for`'s (`to` is accepted too). The
+/// hidden name's prefix is what `toy verify` recognises to encode the
+/// block as an SMT quantifier instead of a loop.
+fn parse_quantifier(parser: &mut Parser) -> ParserResult<ExprRef> {
+    let location = parser.current_source_location();
+    let universal = matches!(parser.peek(), Some(Kind::Identifier(s)) if s == "forall");
+    parser.next();
+    let var = match parser.peek().cloned() {
+        Some(Kind::Identifier(s)) => parser.string_interner.get_or_intern(s),
+        _ => unreachable!("checked by the caller"),
+    };
+    parser.next();
+    parser.expect_err(&Kind::In)?;
+    parser.push_context(crate::parser::core::ParseContext::Condition);
+    let start = super::parse_logical_expr(parser);
+    parser.pop_context();
+    let start = start?;
+    match parser.peek() {
+        Some(Kind::DotDot) | Some(Kind::To) => {
+            parser.next();
+        }
+        other => {
+            let found = other.describe_token();
+            let at = parser.current_source_location();
+            let error = ParserError::generic_error(
+                at,
+                format!(
+                    "a quantifier ranges over integers: write `{} i in lo..hi {{ .. }}`, found {found}",
+                    if universal { "forall" } else { "exists" }
+                ),
+            );
+            // Recorded where it points: returned alone, the block
+            // parser would re-collect it at the cursor with its own text.
+            parser.report_error(error.clone());
+            return Err(error);
+        }
+    }
+    parser.push_context(crate::parser::core::ParseContext::Condition);
+    let end = super::parse_logical_expr(parser);
+    parser.pop_context();
+    let end = end?;
+    let body = super::parse_block(parser)?;
+
+    let counter = parser.synthetic_counter;
+    parser.synthetic_counter += 1;
+    let prefix = if universal { "__forall_" } else { "__exists_" };
+    let flag = parser.string_interner.get_or_intern(format!("{prefix}{counter}"));
+    let b = &mut parser.ast_builder;
+    let init = if universal { b.bool_true_expr(Some(location)) } else { b.bool_false_expr(Some(location)) };
+    let decl = b.var_stmt(flag, Some(crate::type_decl::TypeDecl::Bool), Some(init), Some(location));
+    let decided = if universal { b.bool_false_expr(Some(location)) } else { b.bool_true_expr(Some(location)) };
+    let target = b.identifier_expr(flag, Some(location));
+    let store = b.add_expr_with_location(Expr::Assign(target, decided), Some(location));
+    let store = b.expression_stmt(store, Some(location));
+    let leave = b.break_stmt(Some(location));
+    let decide = b.block_expr(vec![store, leave], Some(location));
+    let nothing = b.block_expr(vec![], Some(location));
+    let (then_block, else_block) = if universal { (nothing, decide) } else { (decide, nothing) };
+    let test = b.add_expr_with_location(
+        Expr::IfElifElse(body, then_block, vec![], else_block),
+        Some(location),
+    );
+    let test = b.expression_stmt(test, Some(location));
+    let loop_body = b.block_expr(vec![test], Some(location));
+    let lp = b.for_stmt_with_label(None, var, start, end, loop_body, Some(location));
+    let result = b.identifier_expr(flag, Some(location));
+    let result = b.expression_stmt(result, Some(location));
+    Ok(b.block_expr(vec![decl, lp, result], Some(location)))
+}
+
+/// SMT §13.1: `any()` / `assume(c)` in a `verify` block.
+///
+/// `any()` stands for "some value"; its type comes from the `val x: T =
+/// any()` it initialises (`parse_var_def` swaps in the typed call), so
+/// here it is a placeholder recorded in `untyped_any`.
+///
+/// `assume(c)` drops the inputs that fail `c`. It becomes
+/// `if c { } else { continue @__verify_trial }`: the next trial of the
+/// loop the block runs in (`toy test`), or a path that ends
+/// (`toy verify`).
+fn parse_verify_builtin(parser: &mut Parser) -> ParserResult<ExprRef> {
+    let location = parser.current_source_location();
+    let is_any = matches!(parser.peek(), Some(Kind::Identifier(s)) if s == "any");
+    parser.next();
+    parser.expect_err(&Kind::ParenOpen)?;
+    if is_any {
+        parser.expect_err(&Kind::ParenClose)?;
+        let placeholder = parser.string_interner.get_or_intern("__verify_any_untyped");
+        let call = parser.ast_builder.call_expr(placeholder, vec![], Some(location));
+        parser.untyped_any.push((call, location));
+        return Ok(call);
+    }
+    let cond = parser.parse_expr_impl()?;
+    parser.expect_err(&Kind::ParenClose)?;
+    let label = parser.string_interner.get_or_intern(crate::ast::VERIFY_TRIAL_LABEL);
+    let b = &mut parser.ast_builder;
+    let skip = b.continue_stmt_with_label(Some(label), Some(location));
+    let reject = b.block_expr(vec![skip], Some(location));
+    let accept = b.block_expr(vec![], Some(location));
+    Ok(b.add_expr_with_location(Expr::IfElifElse(cond, accept, vec![], reject), Some(location)))
 }

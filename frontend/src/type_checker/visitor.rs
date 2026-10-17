@@ -460,6 +460,7 @@ impl<'a> TypeCheckerVisitor<'a> {
             // and panics with `msg` when it's false. The return is `Unit`
             // (it has a normal value path) — no Unknown trick is needed.
             sig(BuiltinFunction::Assert, vec![TypeDecl::Bool, TypeDecl::String], TypeDecl::Unit),
+            sig(BuiltinFunction::LoopInvariant, vec![TypeDecl::Bool], TypeDecl::Bool),
             // `__builtin_sizeof` takes a single probe value and returns the
             // byte size of its type as u64. The arg type is not constrained
             // at signature level — visit_builtin_call leaves type validation

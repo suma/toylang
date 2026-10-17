@@ -2920,6 +2920,7 @@ impl<'a> FunctionLower<'a> {
             | BuiltinFunction::Format => self.lower_builtin_reflection(func, args),
             BuiltinFunction::Panic
             | BuiltinFunction::Assert
+            | BuiltinFunction::LoopInvariant
             | BuiltinFunction::Print
             | BuiltinFunction::Println
             | BuiltinFunction::EPrint
@@ -3750,6 +3751,24 @@ impl<'a> FunctionLower<'a> {
                 // Continue lowering after the assert in the success block.
                 self.switch_to(pass);
                 Ok(None)
+            }
+            BuiltinFunction::LoopInvariant => {
+                expect_args(args, 1, "invariant expects 1 argument")?;
+                // A contract: `--release` neither evaluates nor checks it.
+                if !self.release {
+                    let cond = self
+                        .lower_expr(&args[0])?
+                        .ok_or_else(|| "invariant condition produced no value".to_string())?;
+                    let pass = self.fresh_block();
+                    let fail = self.fresh_block();
+                    self.terminate(Terminator::Branch { cond, then_blk: pass, else_blk: fail });
+                    self.switch_to(fail);
+                    let site = self.current_site();
+                    let message = self.contract_msgs.invariant_violation;
+                    self.terminate(Terminator::Panic { message, site });
+                    self.switch_to(pass);
+                }
+                Ok(self.emit(InstKind::Const(Const::Bool(true)), Some(Type::Bool)))
             }
             BuiltinFunction::Print => self.lower_print(args, false),
             BuiltinFunction::Println => self.lower_print(args, true),

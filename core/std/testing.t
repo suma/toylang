@@ -254,3 +254,79 @@ pub fn assert_golden(path: str, actual: Span<u8>) {
     # is not helped by being told it differs.
     assert_bytes_eq(expected, actual)
 }
+
+# ---- `verify` blocks (SMT §13.1) -----------------------------------
+#
+# `verify "name" { val x: u64 = any() ... }` calls these; nothing else
+# should. `toy test` runs the block's body 100 times, each `any()` a
+# fresh draw from here, seeded from the block's name so a failure
+# reproduces. `toy verify` never runs them: it reads `any()` as "every
+# value of the type" and asks a solver.
+#
+# A uniform 64-bit draw almost never lands on 0, 1 or the type's limits,
+# which is where code breaks, so each draw takes **two** numbers: the
+# value, then which kind of value to return (a limit, a small number,
+# or the value itself). `toy verify` replays a counterexample by
+# queueing `(value, 7)` for each `any()`; 7 always means "the value".
+
+pub fn __verify_seed(seed: u64) {
+    io::random_seed(seed)
+}
+
+fn __verify_kind() -> u64 {
+    io::random() % 8u64
+}
+
+pub fn __verify_any_u64() -> u64 {
+    val v = io::random()
+    val k = __verify_kind()
+    if k == 0u64 { 0u64 } elif k == 1u64 { 1u64 } elif k == 2u64 { 18446744073709551615u64 } elif k == 3u64 { v % 16u64 } else { v }
+}
+
+pub fn __verify_any_u32() -> u32 {
+    val v = io::random()
+    val k = __verify_kind()
+    if k == 0u64 { 0u32 } elif k == 1u64 { 1u32 } elif k == 2u64 { 4294967295u32 } elif k == 3u64 { (v % 16u64) as u32 } else { v as u32 }
+}
+
+pub fn __verify_any_u16() -> u16 {
+    val v = io::random()
+    val k = __verify_kind()
+    if k == 0u64 { 0u16 } elif k == 1u64 { 1u16 } elif k == 2u64 { 65535u16 } elif k == 3u64 { (v % 16u64) as u16 } else { v as u16 }
+}
+
+pub fn __verify_any_u8() -> u8 {
+    val v = io::random()
+    val k = __verify_kind()
+    if k == 0u64 { 0u8 } elif k == 1u64 { 1u8 } elif k == 2u64 { 255u8 } elif k == 3u64 { (v % 16u64) as u8 } else { v as u8 }
+}
+
+pub fn __verify_any_i64() -> i64 {
+    val v = io::random()
+    val k = __verify_kind()
+    if k == 0u64 { 0i64 } elif k == 1u64 { -1i64 } elif k == 2u64 { -9223372036854775807i64 - 1i64 } elif k == 3u64 { 9223372036854775807i64 } elif k == 4u64 { (v % 16u64) as i64 - 8i64 } else { v as i64 }
+}
+
+pub fn __verify_any_i32() -> i32 {
+    val v = io::random()
+    val k = __verify_kind()
+    if k == 0u64 { 0i32 } elif k == 1u64 { -1i32 } elif k == 2u64 { -2147483647i32 - 1i32 } elif k == 3u64 { 2147483647i32 } elif k == 4u64 { (v % 16u64) as i32 - 8i32 } else { v as i32 }
+}
+
+pub fn __verify_any_i16() -> i16 {
+    val v = io::random()
+    val k = __verify_kind()
+    if k == 0u64 { 0i16 } elif k == 1u64 { -1i16 } elif k == 2u64 { -32768i16 } elif k == 3u64 { 32767i16 } elif k == 4u64 { (v % 16u64) as i16 - 8i16 } else { v as i16 }
+}
+
+pub fn __verify_any_i8() -> i8 {
+    val v = io::random()
+    val k = __verify_kind()
+    if k == 0u64 { 0i8 } elif k == 1u64 { -1i8 } elif k == 2u64 { -128i8 } elif k == 3u64 { 127i8 } elif k == 4u64 { (v % 16u64) as i8 - 8i8 } else { v as i8 }
+}
+
+pub fn __verify_any_bool() -> bool {
+    val v = io::random()
+    val k = __verify_kind()
+    if k == 0u64 { false } elif k == 1u64 { true } else { (v & 1u64) == 1u64 }
+}

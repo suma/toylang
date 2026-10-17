@@ -41,7 +41,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 | allocator のリージョン脱出検査 | [`design-docs/REGIONS.md`](design-docs/REGIONS.md) |
 | 解放済みメモリの毒化・再利用検査モード (H0〜H5 landing) | [`design-docs/HEAP_CHECK.md`](design-docs/HEAP_CHECK.md) |
 | RUNTIME-TRAP guard をどう消しているか | [`design-docs/GUARD_ELISION.md`](design-docs/GUARD_ELISION.md) |
-| SMT ソルバの活用 (`toy verify` の trap 報告は landing、契約の証明は提案) | [`design-docs/SMT.md`](design-docs/SMT.md) |
+| SMT ソルバの活用 (`toy verify`、量化子・ループ不変条件・`verify` ブロックは landing。型の不変条件等は選択肢) | [`design-docs/SMT.md`](design-docs/SMT.md) |
 | 生成バイナリが太る理由 (`&mut self` の ABI) | [`design-docs/CODE_SIZE.md`](design-docs/CODE_SIZE.md) |
 | 配列 / Vec の layout (AoS / SoA) の設計 (Phase 0・2 landing 済み) | [`design-docs/DATA_ORIENTED.md`](design-docs/DATA_ORIENTED.md) |
 | Dict の hash 化 / `Set` / Deque / PQ / `Vec` 拡張の設計 (未実装) | [`design-docs/COLLECTIONS.md`](design-docs/COLLECTIONS.md) |
@@ -234,9 +234,11 @@ cargo run -q -p toy -- query type    main.t:7:13 main.t:12:9 [--in mypkg] [--for
 cargo run -q -p toy -- query def     main.t:9:20        # 名前 → 定義位置
 cargo run -q -p toy -- query refs    main.t:5:4         # 定義 → 参照一覧
 cargo run -q -p toy -- query callers twice --in mypkg   # / callees
-# 関数を trap させる入力 (符号なし減算・0 除算・`MIN / -1`・配列添字) を SMT ソルバ
-# (z3、`TOY_SMT_SOLVER` で差し替え) で探し、tree-walker で再実行して確かめたものだけを
-# E0051 (警告) で出す (SMT §11)。引数が整数 / bool の自由関数が対象。見つかれば exit 1
+# 関数を失敗させる入力 (符号なし減算・0 除算・`MIN / -1`・配列添字の trap、`assert`・
+# `ensures`・ループの `invariant` の違反) を SMT ソルバ (z3、`TOY_SMT_SOLVER` で差し替え) で
+# 探し、tree-walker で再実行して確かめたものだけを E0051 (警告) で出す。証明できた契約は
+# proved と出る (SMT §11 / §12)。引数が整数 / bool の自由関数と `verify` ブロック (エントリと
+# tests/*.t) が対象。呼ばれた関数は本体を追う (requires は呼び出し点の義務)。見つかれば exit 1
 cargo run -q -p toy -- verify mypkg [--stdlib] [--format=text|json]
 cargo run -q -p toy -- clean mypkg [--all] [--format=text|json]   # 出力を消す (--all は build/ ごと)
 cargo run -q -p toy -- version [-v] [--format=text|json]         # 各部の version / git rev / パス
@@ -646,6 +648,14 @@ fn main() -> u64 {
   `assert_growth_at_most(mark, budget)`
   (`ensures allocates(N)` が**関数**の契約なのに対し、こちらは
   **テストの中の区間**に効く)
+- **`verify "name" { ... }` ブロック (SMT §13.1)**: 全入力についての性質を書く。中でだけ
+  `val x: T = any()` (T は整数か bool、型は束縛から。他の位置の `any()` はパースエラー) と
+  `assume(c)` が使える。**`toy test` では 100 回走るテスト** (`any()` は境界値を混ぜた乱数、
+  種はブロック名から、`assume` が偽なら次の試行) で、**`toy verify` では記号的な入力**として
+  証明か反例 (再実行で確認) を出す。パーサが `__verify_seed(..)` + `@__verify_trial: for` の
+  テスト関数 (`__test_verify_N`) に書き換え、`any()` は `core/std/testing.t` の
+  `__verify_any_<T>()` 呼び出し、`assume(c)` は `if c {} else { continue @__verify_trial }` になる。
+  `verify` / `any` / `assume` は contextual
 - **`assert(cond, "msg")` ビルトイン**: `cond` が false のときだけ `panic(msg)` する糖衣。`(bool, str) -> ()`。message は false 時にのみ評価される。JIT は `brif cond, cont, fail; fail: call jit_panic; trap` で lower（success path はオーバヘッド最小、failure path は panic と同じ helper）
 - **`?` (Try) 演算子**: postfix early-return。`expr?` は inner の型に応じて `Result<T, E>` か `Option<T>` の match に desugar し、success arm では unwrap 値を返し、error arm では enclosing 関数から `return` で伝播する。Parser が `Expr::Try { inner, .. }` を emit、type checker が in-place で `Block { val __try_t = inner; match __try_t { Ok(__try_v) => __try_v as T, Err(__try_e) => { return __try_t; panic("?-unreachable") } } }` に rewrite。backend (interpreter / AOT / JIT) は rewritten Match のみを観測。**success 型の変更を跨ぐ伝播** (`read_file(p)?` を `-> Result<u64, str>` で受ける) は error arm が宣言戻り型に対して `Result::Err(__try_e)` を再構築する (TRY-ERR-RETYPE、`return` の enum 構築は lowering 対応済み)。error 型の変更は `E2: From<E1>` で変換 (無ければ型エラー)。**`return` 式は宣言戻り型と突き合わせて検査される** (closure body は除外 — 合成関数として別戻り型を持つ)。Unit 関数内の `?` は型エラー。**成功型は compound でもよい** (TRY-COMPOUND、2026-09-06): `val f = File::open(p)?` / `Result<(i64,i64), E>` / `Result<Vec<u64>, E>` が 3 backend で動く (desugar の `as T` は scalar のときだけ吐く)。**制約**: inner は `Result` か `Option` 以外不可、AOT は `match` scrutinee 等の MVP 制約を継承
 - **`??` (null-coalesce) 演算子** (NULL-COALESCE): `a ?? b` は `a` が `Option::Some` / `Result::Ok` なら中身を、`None` / `Err` なら `b` を評価して返す。**右結合** (`a ?? b ?? c` = `a ?? (b ?? c)`)、比較演算子より密で shift 未満 (`a ?? b == c` = `(a ?? b) == c`)。**default は遅延評価** — type checker が `Block { val t = a; match t { Some(v) => v as T, None => b } }` に書き換えるので、`b` は None / Err パスでのみ走る (`unwrap_or` の結果、`unwrap_or_else` の評価規律)。lhs は `Option<T>` / `Result<T, E>` のみ、両 arm は同型 (bare `Option::None` の未解決 success 型は default 側が決める)。binary operand / 条件 / tail など `visit_expr` を通らない位置は checker が型だけ付けて、pool 書き換えは `apply_null_coalesce_rewrites` の post-pass で行う (バックエンドはいずれの経路でも desugar 後の Block のみを見る)。例: `interpreter/example/null_coalesce.t`
@@ -700,6 +710,12 @@ fn main() -> u64 {
   追えない呼び出し (`extern` / closure / `dyn`) に到達すると警告。
   カウンタ読みは許す。**定数引数の呼び出しが自分の `requires` を破る**
   場合も同じコードで警告 (値つき)。`const` 初期化子ではエラー (`E0017`)
+- **量化子とループ不変条件 (SMT §12)**: `forall i in a..b { 式 }` / `exists i in a..b { 式 }`
+  (範囲つきのみ、`to` も可、どこでも書ける bool 式。パーサがフラグ変数 + `for` + `break` に
+  書き換える) と `while 条件 invariant I { }` (複数可。**ループの頭** — 入口・各周回の後・
+  抜ける判定 — で検査、`--release` で消え、`INTERPRETER_CONTRACTS` では `ensures` に従う。
+  パーサが頭を `__invariant(I) && 条件` に書き換える。`for` には書けない)。3 語とも contextual。
+  `toy verify` が量化子を SMT の量化子に、不変条件を帰納法に使う
 - **Design by Contract キーワード**: `requires`（事前条件）, `ensures`（事後条件）。
   `ensures` 内では **`old(expr)`** が「関数入口時点の値」を指す (ALLOC-CONTRACT、3 backend)。
   **`requires` は RUNTIME-TRAP の guard を消す** (CONTRACT-ELISION): `requires b != 0`

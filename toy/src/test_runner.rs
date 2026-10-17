@@ -277,7 +277,7 @@ fn run_in_package(pkg: &Package, opts: &Options) -> Result<(), String> {
 /// module roots include `src/`, and running the module as its own
 /// program would compile it a second time. A file under `tests/` is
 /// its own program — that is what the directory is for.
-fn discover(pkg: &Package) -> Result<Vec<PathBuf>, String> {
+pub(crate) fn discover(pkg: &Package) -> Result<Vec<PathBuf>, String> {
     let mut out: Vec<PathBuf> = Vec::new();
     let tests_dir = pkg.root.join("tests");
     if tests_dir.is_dir() {

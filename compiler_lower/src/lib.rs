@@ -83,6 +83,8 @@ pub struct ContractMessages {
     /// receiver's type. Interning it unconditionally keeps the
     /// receiver's name available no matter what the source says.
     pub self_ident: DefaultSymbol,
+    /// SMT §12: a loop `invariant` that evaluated to false.
+    pub invariant_violation: DefaultSymbol,
 }
 
 impl ContractMessages {
@@ -98,6 +100,7 @@ impl ContractMessages {
             index_out_of_bounds: interner
                 .get_or_intern("array index out of bounds (index is at or past the array's length)"),
             self_ident: interner.get_or_intern("self"),
+            invariant_violation: interner.get_or_intern(compiler_ir::LOOP_INVARIANT_VIOLATION),
         }
     }
 }

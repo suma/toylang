@@ -1455,6 +1455,10 @@ impl<'a, 'b> State<'a, 'b> {
                         "{} is not supported in the interpreter JIT",
                         op.builtin_name()
                     )),
+                    BuiltinFunction::LoopInvariant => {
+                        // Rejected by eligibility; unreachable here.
+                        Err("loop `invariant` is not supported in the interpreter JIT".to_string())
+                    }
                     BuiltinFunction::HeapPoison => {
                         // Rejected by eligibility; unreachable here.
                         Err("__builtin_heap_poison is not supported in the interpreter JIT"

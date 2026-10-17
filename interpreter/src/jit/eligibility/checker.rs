@@ -2132,6 +2132,11 @@ impl<'a> Checker<'a> {
                     // gaps, and not an observable difference.
                     // HEAP-CHECK H4: a heap-check hook; the tree-walker
                     // has the heap check, so decline.
+                    // SMT §12: a contract check; the tree-walker has it.
+                    BuiltinFunction::LoopInvariant => {
+                        self.reject(|| "loop `invariant` is not supported in the interpreter JIT".to_string());
+                        None
+                    }
                     BuiltinFunction::HeapPoison => {
                         self.reject(|| {
                             "__builtin_heap_poison is not supported in the interpreter JIT"

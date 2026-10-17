@@ -44,6 +44,20 @@ thread_local! {
 // (derive from the clock + pid on first use); `Some(s)` = explicit
 // seed from `io_random_seed`, honoured literally (including `0`).
 thread_local! {
+    /// SMT §13.1: numbers `random()` hands out before it draws, so
+    /// `toy verify` can replay a `verify` block with the inputs the
+    /// solver found. Empty except during such a replay.
+    static RANDOM_REPLAY: RefCell<std::collections::VecDeque<u64>> =
+        const { RefCell::new(std::collections::VecDeque::new()) };
+}
+
+/// SMT §13.1: queue `values` for the next `random()` calls (on this
+/// thread, this engine). Replaces whatever was queued.
+pub fn set_random_replay(values: Vec<u64>) {
+    RANDOM_REPLAY.with(|q| *q.borrow_mut() = values.into());
+}
+
+thread_local! {
     static RANDOM_STATE: RefCell<Option<u64>> = const { RefCell::new(None) };
 }
 
@@ -1101,6 +1115,9 @@ fn io_file_exists(args: &[Value]) -> Result<Value, InterpreterError> {
 /// Mirrors `toylang_rt::toy_io_random` step-for-step so the sequences
 /// agree between the interpreter and the compiled backends.
 fn io_random(_args: &[Value]) -> Result<Value, InterpreterError> {
+    if let Some(v) = RANDOM_REPLAY.with(|q| q.borrow_mut().pop_front()) {
+        return Ok(u64_result(v));
+    }
     let out = RANDOM_STATE.with(|s| {
         let mut st = *s.borrow();
         if st.is_none() {

@@ -1249,6 +1249,10 @@ pub fn unsigned_underflow_kind(ty: Type) -> Option<u64> {
 ///
 /// `a` is signed because an array index can be negative before the
 /// end-relative rewrite applies.
+/// SMT §12: what every engine stops with when a loop `invariant` is
+/// false. One string, so the four engines cannot word it differently.
+pub const LOOP_INVARIANT_VIOLATION: &str = "Contract violation: loop `invariant` evaluated to false";
+
 pub fn panic_values_message(kind: u64, a: i64, b: u64) -> String {
     match kind {
         panic_kind::U64_UNDERFLOW => {

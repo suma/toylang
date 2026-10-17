@@ -255,6 +255,322 @@ fn non_scalar_parameters_are_skipped_with_a_reason() {
     assert_eq!(status_of(&doc, "main")["status"], "skipped");
 }
 
+fn goal<'a>(doc: &'a serde_json::Value, function: &str, kind: &str) -> Vec<&'a serde_json::Value> {
+    status_of(doc, function)["goals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|g| g["kind"] == kind)
+        .collect()
+}
+
+/// SMT §12: `ensures`, `assert`, loop `invariant` and `forall` are goals
+/// the solver proves.
+#[test]
+fn contracts_invariants_and_quantifiers_are_proved() {
+    if !have_solver() {
+        return;
+    }
+    let src = format!(
+        "{}{MAIN}",
+        r#"
+fn sum_to(n: u64) -> u64
+    requires n < 1000u64
+    ensures result == n * (n + 1u64) / 2u64
+{
+    var s = 0u64
+    var i = 0u64
+    while i <= n invariant 2u64 * s + i == i * i invariant i <= n + 1u64 invariant s <= i * i {
+        s = s + i
+        i = i + 1u64
+    }
+    s
+}
+fn clamp(x: i64, lo: i64, hi: i64) -> i64
+    requires lo <= hi
+    ensures lo <= result && result <= hi
+{
+    if x < lo { lo } elif x > hi { hi } else { x }
+}
+fn mid(a: u64, b: u64) -> u64
+    requires a <= b
+{
+    val m = a + (b - a) / 2u64
+    assert(a <= m && m <= b, "mid out of range")
+    m
+}
+fn all_below(x: u64) -> bool
+    ensures result == (x > 3u64)
+{
+    forall i in 0u64..4u64 { i < x }
+}
+fn early(x: u64) -> u64
+    ensures result <= 10u64
+{
+    if x > 10u64 { return 10u64 }
+    x
+}
+"#
+    );
+    let pkg = package("proofs", &src);
+    let (doc, code) = verify(&pkg);
+    assert_eq!(doc["findings"].as_array().unwrap().len(), 0, "{doc}");
+    assert_eq!(code, 0);
+    for (f, kind, n) in [
+        ("sum_to", "ensures", 1),
+        ("sum_to", "invariant_entry", 3),
+        ("sum_to", "invariant_kept", 3),
+        ("clamp", "ensures", 1),
+        ("mid", "assert", 1),
+        ("all_below", "ensures", 1),
+        ("early", "ensures", 1),
+    ] {
+        let goals = goal(&doc, f, kind);
+        assert_eq!(goals.len(), n, "{f} {kind}: {doc}");
+        for g in goals {
+            assert_eq!(g["status"], "proved", "{f} {kind}: {g}");
+        }
+    }
+}
+
+/// A broken `ensures`, `assert` or `invariant` is reported with inputs
+/// that were run and seen to fail.
+#[test]
+fn broken_contracts_are_refuted_with_inputs_that_fail() {
+    if !have_solver() {
+        return;
+    }
+    let src = format!(
+        "{}{MAIN}",
+        r#"
+fn bad_clamp(x: i64, lo: i64, hi: i64) -> i64
+    requires lo <= hi
+    ensures lo <= result && result <= hi
+{
+    if x < lo { lo } elif x > hi { hi - 1i64 } else { x }
+}
+fn bad_mid(a: u64, b: u64) -> u64 {
+    val m = (a + b) / 2u64
+    assert(m >= a, "mid below a")
+    m
+}
+fn starts_wrong(n: u64) -> u64 {
+    var i = 0u64
+    while i < n invariant i >= 1u64 {
+        i = i + 1u64
+    }
+    i
+}
+"#
+    );
+    let pkg = package("refuted", &src);
+    let (doc, code) = verify(&pkg);
+    assert_eq!(code, 1);
+    let f = findings_of(&doc, "bad_clamp");
+    assert_eq!(f[0]["kind"], "ensures", "{doc}");
+    assert!(f[0]["message"].as_str().unwrap().contains("`ensures` clause #1"), "{doc}");
+    assert_eq!(findings_of(&doc, "bad_mid")[0]["kind"], "assert", "{doc}");
+    assert_eq!(findings_of(&doc, "bad_mid")[0]["message"], "mid below a");
+    let f = findings_of(&doc, "starts_wrong");
+    assert_eq!(f[0]["kind"], "invariant_entry", "{doc}");
+    assert!(f[0]["message"].as_str().unwrap().contains("loop `invariant`"), "{doc}");
+}
+
+/// A true but non-inductive invariant, and an `ensures` the invariants
+/// are too weak for, are neither proved nor reported as failures.
+#[test]
+fn what_cannot_be_proved_says_why() {
+    if !have_solver() {
+        return;
+    }
+    let src = format!(
+        "{}{MAIN}",
+        r#"
+fn powers(n: u64) -> u64
+    requires n < 10u64
+{
+    var a = 0u64
+    var b = 1u64
+    while a < n invariant b != 0u64 {
+        b = b * 2u64
+        a = a + 1u64
+    }
+    b
+}
+fn weak(n: u64) -> u64
+    requires n < 1000u64
+    ensures result == n * (n + 1u64) / 2u64
+{
+    var s = 0u64
+    var i = 0u64
+    while i <= n invariant i <= n + 1u64 {
+        s = s + i
+        i = i + 1u64
+    }
+    s
+}
+"#
+    );
+    let pkg = package("unproved", &src);
+    let (doc, code) = verify(&pkg);
+    assert_eq!(doc["findings"].as_array().unwrap().len(), 0, "{doc}");
+    assert_eq!(code, 0);
+    let kept = goal(&doc, "powers", "invariant_kept");
+    assert_eq!(kept[0]["status"], "unproved", "{doc}");
+    assert!(kept[0]["reason"].as_str().unwrap().contains("not inductive"), "{doc}");
+    let ens = goal(&doc, "weak", "ensures");
+    assert_eq!(ens[0]["status"], "unproved", "{doc}");
+    assert!(ens[0]["reason"].as_str().unwrap().contains("fact is missing"), "{doc}");
+}
+
+/// An `assert` that opens the body and reads only the parameters is the
+/// function refusing a bad call (`clamp`'s bounds the wrong way round):
+/// assumed like `requires`, not reported.
+#[test]
+fn argument_checks_are_not_findings() {
+    if !have_solver() {
+        return;
+    }
+    let src = format!(
+        "{}{MAIN}",
+        r#"
+fn clamp_u8(x: u8, lo: u8, hi: u8) -> u8 {
+    assert(lo <= hi, "clamp: the low bound is above the high one")
+    if x < lo { lo } elif x > hi { hi } else { x }
+}
+fn span(lo: u64, hi: u64) -> u64 {
+    assert(lo < hi, "empty")
+    hi - lo
+}
+"#
+    );
+    let pkg = package("argcheck", &src);
+    let (doc, code) = verify(&pkg);
+    assert_eq!(doc["findings"].as_array().unwrap().len(), 0, "{doc}");
+    assert_eq!(code, 0);
+    // The check is what makes `hi - lo` safe.
+    assert_eq!(goal(&doc, "span", "underflow")[0]["status"], "proved", "{doc}");
+}
+
+const VERIFY_BLOCKS: &str = r#"
+fn mid(a: u64, b: u64) -> u64 { a + (b - a) / 2u64 }
+fn bad_mid(a: u64, b: u64) -> u64 { (a + b) / 2u64 }
+fn abs8(x: i8) -> i8 { if x < 0i8 { -x } else { x } }
+
+verify "mid stays between its bounds" {
+    val a: u64 = any()
+    val b: u64 = any()
+    assume(a <= b)
+    val m = mid(a, b)
+    assert(a <= m && m <= b, "mid out of range")
+}
+
+verify "bad mid stays between its bounds" {
+    val a: u64 = any()
+    val b: u64 = any()
+    assume(a <= b)
+    assert(bad_mid(a, b) >= a, "bad mid below a")
+}
+
+verify "abs is not negative" {
+    val x: i8 = any()
+    assert(abs8(x) >= 0i8, "abs went negative")
+}
+
+fn main() -> u64 { 0u64 }
+"#;
+
+/// SMT §13.1: a `verify` block is proved for every `any()` value (the
+/// callee inlined), or refuted with the values that fail, named after
+/// the bindings.
+#[test]
+fn verify_blocks_are_proved_or_refuted_for_every_value() {
+    if !have_solver() {
+        return;
+    }
+    let pkg = package("blocks", VERIFY_BLOCKS);
+    let (doc, code) = verify(&pkg);
+    assert_eq!(code, 1);
+    let ok = goal(&doc, "verify \"mid stays between its bounds\"", "assert");
+    assert_eq!(ok[0]["status"], "proved", "{doc}");
+    let bad = findings_of(&doc, "verify \"bad mid stays between its bounds\"");
+    assert_eq!(bad.len(), 1, "{doc}");
+    assert_eq!(bad[0]["message"], "bad mid below a");
+    let names: Vec<String> = inputs(bad[0]).iter().map(|i| i.split('=').next().unwrap().to_string()).collect();
+    assert_eq!(names, vec!["a", "b"], "{doc}");
+    let abs = findings_of(&doc, "verify \"abs is not negative\"");
+    assert_eq!(inputs(abs[0]), vec!["x=-128i8"], "{doc}");
+}
+
+/// A block in `tests/` calling a package module: the module's function
+/// is inlined, its `requires` is a goal of the call.
+#[test]
+fn a_verify_block_in_tests_checks_the_callees_precondition() {
+    if !have_solver() {
+        return;
+    }
+    let pkg = package("ringpkg", MAIN);
+    std::fs::create_dir_all(pkg.0.join("src")).unwrap();
+    std::fs::create_dir_all(pkg.0.join("tests")).unwrap();
+    std::fs::write(
+        pkg.0.join("src/ring.t"),
+        "pub fn wrap_add(i: u64, n: u64) -> u64\n    requires i < 8u64\n    requires n < 8u64\n{\n    (i + n) % 8u64\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.0.join("tests/ring_props.t"),
+        r#"
+verify "stays inside the ring" {
+    val i: u64 = any()
+    val n: u64 = any()
+    assume(i < 8u64)
+    assume(n < 8u64)
+    assert(ring::wrap_add(i, n) < 8u64, "outside the ring")
+}
+
+verify "forgets the precondition" {
+    val i: u64 = any()
+    assert(ring::wrap_add(i, 1u64) < 8u64, "outside the ring")
+}
+
+fn main() -> u64 { 0u64 }
+"#,
+    )
+    .unwrap();
+    let (doc, code) = verify(&pkg);
+    assert_eq!(code, 1);
+    let ok = goal(&doc, "verify \"stays inside the ring\"", "assert");
+    assert_eq!(ok[0]["status"], "proved", "{doc}");
+    let f = findings_of(&doc, "verify \"forgets the precondition\"");
+    assert_eq!(f[0]["kind"], "call_requires", "{doc}");
+    assert!(f[0]["message"].as_str().unwrap().contains("`requires` clause #1 of function `wrap_add`"), "{doc}");
+    assert_eq!(f[0]["at"]["file"], "tests/ring_props.t", "{doc}");
+}
+
+/// Without a solver, `toy test` runs a `verify` block as a property
+/// test: the body 100 times with drawn values (limits included), the
+/// same verdict on both lanes.
+#[test]
+fn toy_test_runs_verify_blocks_as_property_tests() {
+    let pkg = package("proptest", VERIFY_BLOCKS);
+    let out = Command::new(toy_bin())
+        .args(["test", "--backend", "vm", "--format=json"])
+        .arg(&pkg.0)
+        .env("TOYLANG_CORE_MODULES", stdlib())
+        .output()
+        .expect("spawn toy");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let records: Vec<serde_json::Value> = serde_json::from_str(&text)
+        .unwrap_or_else(|e| panic!("toy test printed no JSON ({e}): {text}"));
+    let failure = |name: &str| {
+        records.iter().find(|r| r["name"] == name).unwrap_or_else(|| panic!("{name}: {text}"))["failure"].clone()
+    };
+    assert!(failure("mid stays between its bounds").is_null(), "{text}");
+    assert!(failure("bad mid stays between its bounds").as_str().unwrap().contains("bad mid below a"));
+    // -128 is one of the limits a draw lands on.
+    assert!(failure("abs is not negative").as_str().unwrap().contains("abs went negative"));
+}
+
 #[test]
 fn a_missing_solver_is_named() {
     let pkg = package("nosolver", MAIN);

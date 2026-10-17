@@ -36,6 +36,14 @@ PostToolUse フック)。差し戻されたら、その行を直してから先�
 4. **実行とテスト** — `toy run <パッケージ>`、`toy test <パッケージ>`
    (`test "名前" { assert_eq(a, b) }` ブロックを走らせる。置き場所は下の
    「テストの置き場所」)
+5. **検証** (z3 があれば) — `toy verify <パッケージ> --format=json`。引数が
+   整数 / bool の関数について、trap・`assert`・`ensures`・ループの
+   `invariant` を破る入力を探し (走らせて確かめたものだけ報告、exit 1)、
+   契約ごとに `proved` / `unproved` (理由つき) を答える。`forall i in a..b { .. }`
+   と `while c invariant I { .. }` が書ける。`unproved` の理由が
+   "a fact is missing" なら不変条件を強める。全入力についての性質は
+   `verify "名前" { val x: u64 = any()  assume(..)  assert(..) }` に書く
+   (`toy test` では乱数で 100 回、`toy verify` では全入力)
 
 **`toy` はパッケージ単位で動く**: `main.t` か `src/` を持つディレクトリ
 (その中の `.t` ファイルを渡してもよい)。単独の `.t` だけを置いた場所では

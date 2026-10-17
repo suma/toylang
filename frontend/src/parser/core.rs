@@ -243,6 +243,12 @@ pub struct Parser<'a> {
     /// `old(old(x))` — which would snapshot the same instant — is a
     /// parse error rather than a silently accepted no-op.
     pub(super) in_ensures_clause: bool,
+    /// SMT §13.1: set while parsing a `verify "name" { }` body, where
+    /// `any()` and `assume(c)` mean something.
+    pub(super) in_verify_block: bool,
+    /// `any()` calls not yet given a type by a `val x: T = any()`; one
+    /// left over when the block ends is a parse error.
+    pub(super) untyped_any: Vec<(ExprRef, crate::type_checker::SourceLocation)>,
     /// ALLOC-CONTRACT: the expressions collected from `old(...)` in
     /// the contract clauses of the function being parsed, in the
     /// order met. `parse_contract_clauses` takes this and hands it to
@@ -395,6 +401,8 @@ impl<'a> Parser<'a> {
             call_paths: rustc_hash::FxHashMap::default(),
             synthetic_counter: 0,
             in_ensures_clause: false,
+            in_verify_block: false,
+            untyped_any: Vec::new(),
             old_exprs: Vec::new(),
             last_alloc_budget: None,
             type_aliases: HashMap::default(),

@@ -923,6 +923,13 @@ pub enum BuiltinFunction {
     // intent at call sites and a single point to disable in the future.
     Assert,
 
+    /// SMT §12: `while cond invariant I { .. }` checks `I` every time
+    /// the loop decides whether to go round again. Built by the parser
+    /// only (no source spelling, so nothing is interned for it):
+    /// `(cond: bool) -> bool`, always `true`; panics when `cond` is
+    /// false, and does not evaluate `cond` when contracts are off.
+    LoopInvariant,
+
     /// SIMD intrinsics (SIMD.md Phase 2). See [`SimdOp`] for the
     /// list and for why lane-wise arithmetic is *not* in it.
     Simd(SimdOp),

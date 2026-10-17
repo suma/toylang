@@ -951,40 +951,70 @@ fn cmd_verify(args: &Args) -> Result<(), String> {
         );
     };
     let pkg = locate(args)?;
-    let source = read_entry(&pkg)?;
-    let name = pkg.entry.to_string_lossy().into_owned();
-    let mut session = compiler_core::CompilerSession::new();
-    let mut program = session
-        .parse_program_all_errors(&source, &name)
-        .map_err(|errors| format!("{} parse error(s); `toy check` shows them", errors.len()))?;
-    if let Err(errors) = interpreter::check_typing_diagnostics(
-        &mut program,
-        session.string_interner_mut(),
-        Some(&source),
-        Some(&name),
-        &pkg.module_roots,
-    ) {
-        return Err(format!("{} type-check error(s); `toy check` shows them", errors.len()));
-    }
     let root = pkg.root.canonicalize().unwrap_or_else(|_| pkg.root.clone());
-    let in_package = |file: &str| {
-        Path::new(file).canonicalize().map(|p| p.starts_with(&root)).unwrap_or(false)
-    };
-    let stdlib = args.stdlib;
-    let report = interpreter::verify::verify_program(
-        &program,
-        session.string_interner_mut(),
-        &solver,
-        &|_, file| stdlib || in_package(file),
-    )?;
+    let entry = pkg.entry.canonicalize().unwrap_or_else(|_| pkg.entry.clone());
+    let canonical = |file: &str| Path::new(file).canonicalize().ok();
+    // The entry (with `src/`) and each `tests/*.t`, as `toy test` sees
+    // them: every test file is a program of its own. Each program
+    // answers for the functions written in it, so a module the test
+    // files share is analysed once, with the entry.
+    let mut docs = Vec::new();
+    let mut texts = String::new();
+    let mut found = 0usize;
+    let mut reports = Vec::new();
+    for file in test_runner::discover(&pkg)? {
+        let file = file.canonicalize().unwrap_or(file);
+        let source = std::fs::read_to_string(&file)
+            .map_err(|e| format!("cannot read `{}`: {e}", file.display()))?;
+        let name = file.to_string_lossy().into_owned();
+        let mut session = compiler_core::CompilerSession::new();
+        let mut program = session.parse_program_all_errors(&source, &name).map_err(|errors| {
+            format!("{}: {} parse error(s); `toy check` shows them", name, errors.len())
+        })?;
+        if let Err(errors) = interpreter::check_typing_diagnostics(
+            &mut program,
+            session.string_interner_mut(),
+            Some(&source),
+            Some(&name),
+            &pkg.module_roots,
+        ) {
+            return Err(format!("{name}: {} type-check error(s); `toy check` shows them", errors.len()));
+        }
+        let is_entry = file == entry;
+        let stdlib = args.stdlib && is_entry;
+        let tests_dir = root.join("tests");
+        let select = |_: &frontend::ast::Function, f: &str| match canonical(f) {
+            Some(p) if is_entry => stdlib || (p.starts_with(&root) && !p.starts_with(&tests_dir)),
+            Some(p) => p == file,
+            None => stdlib,
+        };
+        let report = interpreter::verify::verify_program(
+            &program,
+            session.string_interner_mut(),
+            &solver,
+            &select,
+        )?;
+        found += report.findings.len();
+        if args.json {
+            docs.push(report.to_json(&program));
+        } else {
+            texts.push_str(&report.to_text(&program));
+        }
+        reports.push(report);
+    }
     if args.json {
-        let mut doc = report.to_json(&program);
+        let mut doc = serde_json::json!({
+            "solver": reports.first().map(|r| r.solver.clone()).unwrap_or_default(),
+            "findings": docs.iter().flat_map(|d| d["findings"].as_array().cloned().unwrap_or_default()).collect::<Vec<_>>(),
+            "functions": docs.iter().flat_map(|d| d["functions"].as_array().cloned().unwrap_or_default()).collect::<Vec<_>>(),
+        });
         interpreter::relativize_paths(&mut doc, &root);
         print_json(&doc);
     } else {
-        print!("{}", report.to_text(&program));
+        print!("{texts}");
+        print!("{}", interpreter::verify::summary(&reports));
     }
-    if !report.findings.is_empty() {
+    if found > 0 {
         process::exit(1);
     }
     Ok(())

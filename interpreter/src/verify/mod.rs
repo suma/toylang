@@ -1,23 +1,28 @@
-//! SMT §10.3: find inputs that make a function trap (`toy verify`).
+//! `toy verify`: what an SMT solver can say about a function
+//! (`design-docs/SMT.md` §11, §12).
 //!
 //! A free function whose parameters are all integers or `bool` is run
 //! symbolically: each path through the body carries a path condition,
-//! and at every RUNTIME-TRAP site (unsigned subtraction, integer `/` and
-//! `%`, signed `MIN / -1`, a fixed-size array index) the condition under
-//! which that site traps becomes a query for the solver. A `sat` answer
-//! is a candidate input; it is **replayed on the tree-walker** and only
-//! reported when the run really stops with a trap
-//! (`design-docs/SMT.md` §5). So the encoder may over-approximate —
-//! anything it does not model becomes an unknown value — and the
-//! report still contains only inputs that were seen to fail.
+//! and every place where something must hold becomes a **goal**:
 //!
-//! What the encoder does not model, and therefore treats as an
-//! arbitrary value of the right type: calls (their results), loops
-//! (every name the loop may write is forgotten after it, and the body
-//! is explored once with those names unknown), shifts, fields, floats,
-//! and anything that is not an integer, `bool` or fixed-size array.
-//! Those cost precision (a missed trap, or a candidate the replay
-//! rejects), never a wrong report.
+//! - a RUNTIME-TRAP site (unsigned subtraction, integer `/` and `%`,
+//!   signed `MIN / -1`, a fixed-size array index) must not trap;
+//! - an `assert(c, ..)` must see `c` true;
+//! - each `ensures` clause must hold on every way out;
+//! - each loop `invariant` must hold on entry and be kept by every
+//!   iteration (after which the loop is known to have left with the
+//!   invariant true and the condition false, or by a `break`).
+//!
+//! For each goal the solver is asked whether some input breaks it.
+//! `unsat` on every path proves it; a `sat` answer is a candidate
+//! input, which is **replayed on the tree-walker** and reported only
+//! when the run really fails there (SMT.md §5). So the encoder may
+//! over-approximate -- anything it does not model becomes an unknown
+//! value, which only costs precision -- and a reported failure is one
+//! that was seen to happen.
+//!
+//! "Proved" is claimed only when the exploration was complete: a
+//! function whose paths were cut by the budgets proves nothing.
 
 pub mod solver;
 
@@ -38,46 +43,73 @@ use crate::value::Value;
 use solver::{SatResult, Solver};
 
 /// Paths one expression may fan out into before the rest are dropped.
-/// Dropping is safe: it only means some traps are not looked for.
+/// Dropping is safe for finding failures (some are not looked for) and
+/// is recorded, so nothing is claimed proved afterwards.
 const MAX_PATHS: usize = 64;
-/// Trap queries per function.
+/// Queries per function.
 const MAX_OBLIGATIONS: usize = 256;
-/// Candidate inputs tried per trap site before giving up on it.
-const MODELS_PER_SITE: usize = 3;
+/// Candidate inputs tried per goal before giving up on it.
+const MODELS_PER_GOAL: usize = 3;
 /// Loop iterations a replay may run (same budget as `--check`).
 const REPLAY_STEP_BUDGET: u64 = 100_000;
 
+/// What must hold at a place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TrapKind {
+pub enum GoalKind {
     Underflow,
     DivByZero,
     DivOverflow,
     IndexOutOfBounds,
+    Assert,
+    /// The `ensures` clause with this (0-based) index.
+    Ensures(usize),
+    /// A loop `invariant` before the first iteration.
+    InvariantEntry,
+    /// A loop `invariant` after an iteration.
+    InvariantKept,
+    /// The `requires` of the function called here (inlined calls).
+    CallRequires(DefaultSymbol),
 }
 
-impl TrapKind {
-    pub fn name(self) -> &'static str {
+impl GoalKind {
+    pub fn name(self) -> String {
         match self {
-            TrapKind::Underflow => "unsigned subtraction underflow",
-            TrapKind::DivByZero => "integer division by zero",
-            TrapKind::DivOverflow => "signed division overflow (MIN / -1)",
-            TrapKind::IndexOutOfBounds => "array index out of bounds",
+            GoalKind::Underflow => "unsigned subtraction underflow".to_string(),
+            GoalKind::DivByZero => "integer division by zero".to_string(),
+            GoalKind::DivOverflow => "signed division overflow (MIN / -1)".to_string(),
+            GoalKind::IndexOutOfBounds => "array index out of bounds".to_string(),
+            GoalKind::Assert => "assert".to_string(),
+            GoalKind::Ensures(i) => format!("ensures #{}", i + 1),
+            GoalKind::InvariantEntry => "invariant holds on entry".to_string(),
+            GoalKind::InvariantKept => "invariant is kept by an iteration".to_string(),
+            GoalKind::CallRequires(_) => "the callee's requires".to_string(),
         }
     }
 
     pub fn slug(self) -> &'static str {
         match self {
-            TrapKind::Underflow => "underflow",
-            TrapKind::DivByZero => "div_by_zero",
-            TrapKind::DivOverflow => "div_overflow",
-            TrapKind::IndexOutOfBounds => "index_out_of_bounds",
+            GoalKind::Underflow => "underflow",
+            GoalKind::DivByZero => "div_by_zero",
+            GoalKind::DivOverflow => "div_overflow",
+            GoalKind::IndexOutOfBounds => "index_out_of_bounds",
+            GoalKind::Assert => "assert",
+            GoalKind::Ensures(_) => "ensures",
+            GoalKind::InvariantEntry => "invariant_entry",
+            GoalKind::InvariantKept => "invariant_kept",
+            GoalKind::CallRequires(_) => "call_requires",
         }
+    }
+
+    /// Written by the user (as opposed to a trap the language adds).
+    pub fn is_contract(self) -> bool {
+        matches!(
+            self,
+            GoalKind::Assert | GoalKind::Ensures(_) | GoalKind::InvariantEntry | GoalKind::InvariantKept
+        )
     }
 }
 
-/// The messages the engines stop with for a RUNTIME-TRAP. A replay
-/// that stops with anything else (a user `panic`, a failed `assert`)
-/// did not reach the trap the solver aimed at.
+/// The messages the engines stop with for a RUNTIME-TRAP.
 fn is_trap_message(message: &str) -> bool {
     message.contains("subtraction underflowed")
         || message.starts_with("integer division by zero")
@@ -85,14 +117,14 @@ fn is_trap_message(message: &str) -> bool {
         || message.starts_with("array index out of bounds")
 }
 
-/// One confirmed trap.
+/// One failure seen on replay.
 #[derive(Debug, Clone)]
 pub struct Finding {
     pub function: String,
-    pub kind: TrapKind,
-    /// The site the solver aimed at.
+    pub kind: GoalKind,
+    /// The place the solver aimed at.
     pub site: Option<SourceLocation>,
-    /// Where the replay stopped (normally the same place).
+    /// Where the replay stopped.
     pub at: Option<SourceLocation>,
     /// `(parameter, value)` in declaration order.
     pub inputs: Vec<(String, String)>,
@@ -100,19 +132,35 @@ pub struct Finding {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoalStatus {
+    Proved,
+    Refuted,
+    /// Neither: the reason says which way it fell short.
+    Unproved(&'static str),
+}
+
+#[derive(Debug, Clone)]
+pub struct Goal {
+    pub kind: GoalKind,
+    pub site: Option<SourceLocation>,
+    pub status: GoalStatus,
+}
+
 #[derive(Debug, Clone)]
 pub enum FunctionStatus {
     Analyzed {
-        /// Trap sites looked at (after path splitting, per path).
+        /// Queries asked (a goal on several paths counts once per path).
         sites: usize,
-        /// Paths the solver proved cannot trap.
+        /// Of those, the ones the solver answered `unsat`.
         proved: usize,
         /// Queries the solver gave up on.
         unknown: usize,
         /// Candidates the replay did not confirm.
         unconfirmed: usize,
-        /// Some paths or sites were dropped by the budgets.
+        /// Some paths or queries were dropped by the budgets.
         truncated: bool,
+        goals: Vec<Goal>,
     },
     Skipped(String),
 }
@@ -149,14 +197,47 @@ pub fn verify_program(
         .iter()
         .filter_map(|f| f.return_type.clone().map(|t| (f.name, t)))
         .collect();
+    // Functions a call can be inlined into: a bare name only one
+    // function has (BARE-NAME-COLLISION would make it a guess).
+    let mut seen: HashMap<DefaultSymbol, usize> = HashMap::default();
+    for f in &program.function {
+        *seen.entry(f.name).or_insert(0) += 1;
+    }
+    let callees: HashMap<DefaultSymbol, Rc<Function>> = program
+        .function
+        .iter()
+        .filter(|f| seen.get(&f.name) == Some(&1) && !f.is_extern && f.generic_params.is_empty())
+        .map(|f| (f.name, f.clone()))
+        .collect();
+    // `ring::wrap_add(..)`: the module's last segment and the name.
+    let mut qualified_seen: HashMap<(DefaultSymbol, DefaultSymbol), usize> = HashMap::default();
+    let mut qualified: HashMap<(DefaultSymbol, DefaultSymbol), Rc<Function>> = HashMap::default();
+    for (i, f) in program.function.iter().enumerate() {
+        let Some(module) = program.function_module_paths.get(i).cloned().flatten() else { continue };
+        let Some(last) = module.last().copied() else { continue };
+        *qualified_seen.entry((last, f.name)).or_insert(0) += 1;
+        if !f.is_extern && f.generic_params.is_empty() {
+            qualified.insert((last, f.name), f.clone());
+        }
+    }
+    qualified.retain(|k, _| qualified_seen.get(k) == Some(&1));
 
     let mut functions = Vec::new();
     let mut findings = Vec::new();
     for function in &program.function {
         let name = interner.resolve(function.name).unwrap_or("?").to_string();
-        if name.starts_with("__test_") || function.is_extern {
+        let is_verify_block = name.starts_with(frontend::ast::VERIFY_FUNCTION_PREFIX);
+        if (name.starts_with("__test_") && !is_verify_block) || function.is_extern {
             continue;
         }
+        let name = if is_verify_block {
+            match program.tests.iter().find(|t| t.function == function.name) {
+                Some(t) => format!("verify \"{}\"", t.name),
+                None => name,
+            }
+        } else {
+            name
+        };
         let file = program
             .location_pool
             .get_stmt_location(&function.code)
@@ -165,10 +246,11 @@ pub fn verify_program(
         if !select(function, file) {
             continue;
         }
-        let status = match skip_reason(function) {
+        let skip = if is_verify_block { None } else { skip_reason(function) };
+        let status = match skip {
             Some(reason) => FunctionStatus::Skipped(reason),
             None => {
-                let mut engine = Engine::new(program, interner, &fn_returns);
+                let mut engine = Engine::new(program, interner, &fn_returns, &callees, &qualified);
                 engine.explore(function);
                 let outcome = engine.query(&mut solver, &shared, function, &name)?;
                 findings.extend(outcome.findings);
@@ -185,7 +267,7 @@ fn skip_reason(function: &Function) -> Option<String> {
         return Some("generic".to_string());
     }
     if function.parameter.is_empty() {
-        return Some("no parameters: the inputs are fixed, so a trap shows on the first run".to_string());
+        return Some("no parameters: the inputs are fixed, so a failure shows on the first run".to_string());
     }
     for (_, ty) in &function.parameter {
         if int_of(ty).is_none() && !matches!(ty, TypeDecl::Bool) {
@@ -208,6 +290,19 @@ fn int_of(ty: &TypeDecl) -> Option<(u32, bool)> {
         TypeDecl::Int8 => (8, true),
         _ => return None,
     })
+}
+
+fn int_type(w: u32, signed: bool) -> TypeDecl {
+    match (w, signed) {
+        (64, false) => TypeDecl::UInt64,
+        (64, true) => TypeDecl::Int64,
+        (32, false) => TypeDecl::UInt32,
+        (32, true) => TypeDecl::Int32,
+        (16, false) => TypeDecl::UInt16,
+        (16, true) => TypeDecl::Int16,
+        (8, false) => TypeDecl::UInt8,
+        _ => TypeDecl::Int8,
+    }
 }
 
 /// A symbolic value: an SMT term with the toylang type it stands for.
@@ -233,6 +328,17 @@ fn signed_min(w: u32) -> String {
 struct State {
     pc: Vec<Rc<str>>,
     scopes: Vec<HashMap<DefaultSymbol, Sym>>,
+    /// The `any()` values drawn on this path, in the order drawn.
+    draws: Vec<Draw>,
+}
+
+/// One `any()` of a `verify` block (SMT §13.1).
+#[derive(Clone)]
+struct Draw {
+    term: Rc<str>,
+    ty: TypeDecl,
+    /// The `val` it initialised.
+    name: Option<DefaultSymbol>,
 }
 
 impl State {
@@ -262,9 +368,19 @@ impl State {
 
 struct Obligation {
     site: ExprRef,
-    kind: TrapKind,
+    kind: GoalKind,
     pc: Vec<Rc<str>>,
-    cond: String,
+    /// `None` when the condition could not be encoded: the goal is then
+    /// unproved whatever the other paths say.
+    cond: Option<String>,
+    draws: Vec<Draw>,
+}
+
+/// The `break` and `continue` states of a loop being explored.
+struct LoopFrame {
+    label: Option<DefaultSymbol>,
+    breaks: Vec<State>,
+    continues: Vec<State>,
 }
 
 struct Outcome {
@@ -276,15 +392,32 @@ struct Engine<'a> {
     program: &'a File,
     interner: &'a DefaultStringInterner,
     fn_returns: &'a HashMap<DefaultSymbol, TypeDecl>,
+    /// Functions a call may be inlined into.
+    callees: &'a HashMap<DefaultSymbol, Rc<Function>>,
+    /// The same, by `module::name`.
+    qualified: &'a HashMap<(DefaultSymbol, DefaultSymbol), Rc<Function>>,
+    /// The calls being inlined, innermost last (recursion stops here).
+    inline_stack: Vec<DefaultSymbol>,
     decls: Vec<String>,
     fresh: u32,
     obligations: Vec<Obligation>,
     truncated: bool,
-    /// False while evaluating `requires`: a clause is read for what it
-    /// assumes, not searched for traps, and `&&` does not split.
+    /// False while reading a condition for what it assumes (`requires`,
+    /// an invariant at the head of the havocked loop, an `ensures`
+    /// clause): no goals are collected, and `&&` does not split.
     collecting: bool,
+    /// Which invariant goal a `LoopInvariant` stands for right now.
+    invariant_kind: GoalKind,
     /// Parameter names in the solver (`p0`, `p1`, ...).
     params: Vec<String>,
+    frames: Vec<LoopFrame>,
+    /// Every `return`: the state and the value returned.
+    returns: Vec<(State, Sym)>,
+    /// Names a closure in the function writes; a call may run it.
+    closure_writes: HashSet<DefaultSymbol>,
+    /// `assert`s that check the arguments (see `argument_checks`):
+    /// assumed, like `requires`, rather than goals.
+    argument_checks: HashSet<ExprRef>,
 }
 
 impl<'a> Engine<'a> {
@@ -292,17 +425,27 @@ impl<'a> Engine<'a> {
         program: &'a File,
         interner: &'a DefaultStringInterner,
         fn_returns: &'a HashMap<DefaultSymbol, TypeDecl>,
+        callees: &'a HashMap<DefaultSymbol, Rc<Function>>,
+        qualified: &'a HashMap<(DefaultSymbol, DefaultSymbol), Rc<Function>>,
     ) -> Self {
         Engine {
             program,
             interner,
             fn_returns,
+            callees,
+            qualified,
+            inline_stack: Vec::new(),
             decls: Vec::new(),
             fresh: 0,
             obligations: Vec::new(),
             truncated: false,
             collecting: true,
+            invariant_kind: GoalKind::InvariantEntry,
             params: Vec::new(),
+            frames: Vec::new(),
+            returns: Vec::new(),
+            closure_writes: HashSet::default(),
+            argument_checks: HashSet::default(),
         }
     }
 
@@ -356,15 +499,29 @@ impl<'a> Engine<'a> {
         self.program.statement.get_ref(s)
     }
 
-    fn obligate(&mut self, st: &mut State, site: ExprRef, kind: TrapKind, cond: String) {
-        if self.collecting {
-            if self.obligations.len() < MAX_OBLIGATIONS {
-                self.obligations.push(Obligation { site, kind, pc: st.pc.clone(), cond: cond.clone() });
-            } else {
-                self.truncated = true;
-            }
+    fn name_of(&self, sym: DefaultSymbol) -> &'a str {
+        self.interner.resolve(sym).unwrap_or("")
+    }
+
+    fn push_obligation(&mut self, st: &State, site: ExprRef, kind: GoalKind, cond: Option<String>) {
+        if self.obligations.len() < MAX_OBLIGATIONS {
+            self.obligations.push(Obligation {
+                site,
+                kind,
+                pc: st.pc.clone(),
+                cond,
+                draws: st.draws.clone(),
+            });
+        } else {
+            self.truncated = true;
         }
-        // Past this point the program did not trap.
+    }
+
+    /// A goal `cond` must not hold here; past this point it did not.
+    fn obligate(&mut self, st: &mut State, site: ExprRef, kind: GoalKind, cond: String) {
+        if self.collecting {
+            self.push_obligation(st, site, kind, Some(cond.clone()));
+        }
         st.assume(&format!("(not {cond})"));
     }
 
@@ -376,10 +533,19 @@ impl<'a> Engine<'a> {
         v
     }
 
+    /// Evaluate a condition for what it assumes, not for its goals.
+    fn eval_quiet(&mut self, st: State, e: &ExprRef) -> Vec<(State, Sym)> {
+        let saved = self.collecting;
+        self.collecting = false;
+        let out = self.eval(st, e);
+        self.collecting = saved;
+        out
+    }
+
     // ---- entry --------------------------------------------------------
 
     fn explore(&mut self, function: &Function) {
-        let mut st = State { pc: Vec::new(), scopes: vec![HashMap::default()] };
+        let mut st = State { pc: Vec::new(), scopes: vec![HashMap::default()], draws: Vec::new() };
         for (i, (name, ty)) in function.parameter.iter().enumerate() {
             let p = format!("p{i}");
             let value = if let Some((w, signed)) = int_of(ty) {
@@ -392,18 +558,89 @@ impl<'a> Engine<'a> {
             self.params.push(p);
             st.declare(*name, value);
         }
+        self.closure_writes = self.closure_written_names(function.code);
+        self.argument_checks = self.argument_checks(function);
         // `requires` is what the caller promised: an input that breaks
         // it is not a counterexample (the replay would discard it too).
-        self.collecting = false;
         for clause in &function.requires {
-            let results = self.eval(st.clone(), clause);
+            let results = self.eval_quiet(st.clone(), clause);
             if let [(_, Sym::Bool(t))] = results.as_slice() {
                 st.assume(t);
             }
         }
-        self.collecting = true;
+        // `old(e)` is `__old_N`, evaluated on entry.
+        for (i, e) in function.old_exprs.iter().enumerate() {
+            let value = match self.eval_quiet(st.clone(), e).as_slice() {
+                [(_, v)] => v.clone(),
+                _ => Sym::Unknown,
+            };
+            if let Some(sym) = self.interner.get(format!("__old_{i}")) {
+                st.declare(sym, value);
+            }
+        }
         let body = function.code;
-        self.exec_stmt(st, &body);
+        let mut exits = self.exec_stmt(st, &body);
+        exits.append(&mut self.returns);
+        if function.ensures.is_empty() {
+            return;
+        }
+        let result = self.interner.get("result");
+        for (mut s, value) in exits {
+            s.scopes.push(HashMap::default());
+            if let Some(r) = result {
+                s.declare(r, value);
+            }
+            for (k, clause) in function.ensures.iter().enumerate() {
+                for (s2, v) in self.eval_quiet(s.clone(), clause) {
+                    let cond = match v {
+                        Sym::Bool(t) => Some(format!("(not {t})")),
+                        _ => None,
+                    };
+                    self.push_obligation(&s2, *clause, GoalKind::Ensures(k), cond);
+                }
+            }
+        }
+    }
+
+    /// The `assert`s that open the body and read nothing but the
+    /// parameters: `assert(lo <= hi, "clamp: ...")`. They are how a
+    /// function refuses a bad call in every build (a `requires` is gone
+    /// under `--release`), so an input that fails one is the caller's
+    /// mistake, stopped on purpose -- like a `panic` -- not a finding.
+    fn argument_checks(&self, function: &Function) -> HashSet<ExprRef> {
+        let params: HashSet<DefaultSymbol> = function.parameter.iter().map(|(n, _)| *n).collect();
+        let mut out = HashSet::default();
+        let Some(Stmt::Expression(body)) = self.stmt(&function.code) else { return out };
+        let Some(Expr::Block(stmts)) = self.expr(body) else { return out };
+        for s in stmts {
+            let Some(Stmt::Expression(e)) = self.stmt(s) else { break };
+            let Some(Expr::BuiltinCall(BuiltinFunction::Assert, args)) = self.expr(e) else { break };
+            let Some(cond) = args.first() else { break };
+            if !self.reads_only(*cond, &params) {
+                break;
+            }
+            out.insert(*e);
+        }
+        out
+    }
+
+    /// Whether `e` is built from `names`, literals and operators alone.
+    fn reads_only(&self, e: ExprRef, names: &HashSet<DefaultSymbol>) -> bool {
+        match self.expr(&e) {
+            Some(Expr::Identifier(n)) => names.contains(n),
+            Some(Expr::Binary(_, l, r)) => self.reads_only(*l, names) && self.reads_only(*r, names),
+            Some(Expr::Unary(_, inner)) | Some(Expr::Cast(inner, _)) => self.reads_only(*inner, names),
+            Some(e) => self.int_literal_expr(e) || matches!(e, Expr::True | Expr::False),
+            None => false,
+        }
+    }
+
+    fn int_literal_expr(&self, e: &Expr) -> bool {
+        matches!(
+            e,
+            Expr::UInt64(_) | Expr::Int64(_) | Expr::UInt32(_) | Expr::Int32(_) | Expr::UInt16(_)
+                | Expr::Int16(_) | Expr::UInt8(_) | Expr::Int8(_) | Expr::CharLiteral(_)
+        )
     }
 
     // ---- statements ---------------------------------------------------
@@ -417,6 +654,7 @@ impl<'a> Engine<'a> {
             Stmt::Val(name, ann, e) | Stmt::Var(name, ann, Some(e)) => {
                 let name = *name;
                 let ann = ann.clone();
+                let draws_any = self.is_any_call(e);
                 let out = self.eval(st, e);
                 out.into_iter()
                     .map(|(mut s, v)| {
@@ -424,6 +662,11 @@ impl<'a> Engine<'a> {
                             (Sym::Unknown, Some(ty)) => self.fresh_for_type(ty),
                             _ => v,
                         };
+                        if draws_any {
+                            if let Some(d) = s.draws.last_mut() {
+                                d.name = Some(name);
+                            }
+                        }
                         s.declare(name, v);
                         (s, Sym::Unknown)
                     })
@@ -439,14 +682,29 @@ impl<'a> Engine<'a> {
                 vec![(st, Sym::Unknown)]
             }
             Stmt::Return(e) => {
-                if let Some(e) = e {
-                    self.eval(st, e);
+                match e {
+                    Some(e) => {
+                        let out = self.eval(st, e);
+                        self.returns.extend(out);
+                    }
+                    None => self.returns.push((st, Sym::Unknown)),
                 }
                 Vec::new()
             }
-            Stmt::Break(_) | Stmt::Continue(_) => Vec::new(),
-            Stmt::For(_, var, start, end, block) => {
-                let (var, start, end, block) = (*var, *start, *end, *block);
+            Stmt::Break(label) => {
+                if let Some(frame) = self.frame_for(*label) {
+                    frame.breaks.push(st);
+                }
+                Vec::new()
+            }
+            Stmt::Continue(label) => {
+                if let Some(frame) = self.frame_for(*label) {
+                    frame.continues.push(st);
+                }
+                Vec::new()
+            }
+            Stmt::For(label, var, start, end, block) => {
+                let (label, var, start, end, block) = (*label, *var, *start, *end, *block);
                 let mut out = Vec::new();
                 for (s, vals) in self.eval_seq(st, &[start, end]) {
                     let written = self.written_names(&[block]);
@@ -473,32 +731,98 @@ impl<'a> Engine<'a> {
                         _ => Sym::Unknown,
                     };
                     body.declare(var, induction);
+                    self.frames.push(LoopFrame { label, breaks: Vec::new(), continues: Vec::new() });
                     self.eval(body, &block);
+                    self.frames.pop();
                     let mut after = s;
                     self.havoc(&mut after, &written);
                     out.push((after, Sym::Unknown));
                 }
                 out
             }
-            Stmt::While(_, cond, block) => {
-                let (cond, block) = (*cond, *block);
-                let written = self.written_names(&[cond, block]);
-                let mut body = st.clone();
-                self.havoc(&mut body, &written);
-                for (mut s, c) in self.eval(body, &cond) {
-                    if let Sym::Bool(t) = &c {
-                        s.assume(t);
-                    }
-                    self.eval(s, &block);
-                }
-                // Not `!cond` afterwards: a `break` leaves with the
-                // condition still true (`while true { .. break }`).
-                let mut after = st;
-                self.havoc(&mut after, &written);
-                vec![(after, Sym::Unknown)]
-            }
+            Stmt::While(label, head, block) => self.exec_while(st, *label, *head, *block),
             _ => vec![(st, Sym::Unknown)],
         }
+    }
+
+    fn frame_for(&mut self, label: Option<DefaultSymbol>) -> Option<&mut LoopFrame> {
+        match label {
+            None => self.frames.last_mut(),
+            Some(l) => self.frames.iter_mut().rev().find(|f| f.label == Some(l)),
+        }
+    }
+
+    /// Whether a loop head is `__invariant(I) && ...` (SMT §12).
+    fn has_invariant(&self, head: ExprRef) -> bool {
+        match self.expr(&head) {
+            Some(Expr::Binary(Operator::LogicalAnd, l, _)) => {
+                matches!(self.expr(l), Some(Expr::BuiltinCall(BuiltinFunction::LoopInvariant, _)))
+            }
+            _ => false,
+        }
+    }
+
+    fn exec_while(
+        &mut self,
+        st: State,
+        label: Option<DefaultSymbol>,
+        head: ExprRef,
+        block: ExprRef,
+    ) -> Vec<(State, Sym)> {
+        let written = self.written_names(&[head, block]);
+        if !self.has_invariant(head) {
+            // Without an invariant: one pass over the body with every
+            // written name unknown, and nothing known afterwards.
+            let mut body = st.clone();
+            self.havoc(&mut body, &written);
+            self.frames.push(LoopFrame { label, breaks: Vec::new(), continues: Vec::new() });
+            for (mut s, c) in self.eval(body, &head) {
+                if let Sym::Bool(t) = &c {
+                    s.assume(t);
+                }
+                self.eval(s, &block);
+            }
+            self.frames.pop();
+            let mut after = st;
+            self.havoc(&mut after, &written);
+            return vec![(after, Sym::Unknown)];
+        }
+        // With an invariant, induction. The head is evaluated (goals
+        // and all) where the program evaluates it: once on entry ...
+        let saved_kind = self.invariant_kind;
+        self.invariant_kind = GoalKind::InvariantEntry;
+        self.eval(st.clone(), &head);
+        // ... and an arbitrary iteration starts from a state where only
+        // the invariant and the condition are known.
+        let mut h = st;
+        self.havoc(&mut h, &written);
+        self.frames.push(LoopFrame { label, breaks: Vec::new(), continues: Vec::new() });
+        for (mut s, v) in self.eval_quiet(h.clone(), &head) {
+            if let Sym::Bool(t) = &v {
+                s.assume(t);
+            }
+            let ends: Vec<State> = self.eval(s, &block).into_iter().map(|(s, _)| s).collect();
+            let continues = std::mem::take(&mut self.frames.last_mut().expect("pushed").continues);
+            // ... then again after the iteration: this is where the
+            // invariant has to have been kept.
+            for end in ends.into_iter().chain(continues) {
+                self.invariant_kind = GoalKind::InvariantKept;
+                self.eval(end, &head);
+            }
+        }
+        let frame = self.frames.pop().expect("pushed above");
+        self.invariant_kind = saved_kind;
+        // Afterwards: left with the invariant true and the condition
+        // false, or by a `break`.
+        let mut out = Vec::new();
+        for (mut s, v) in self.eval_quiet(h, &head) {
+            if let Sym::Bool(t) = &v {
+                s.assume(&format!("(not {t})"));
+            }
+            out.push((s, Sym::Unknown));
+        }
+        out.extend(frame.breaks.into_iter().map(|s| (s, Sym::Unknown)));
+        out
     }
 
     fn havoc(&mut self, st: &mut State, names: &HashSet<DefaultSymbol>) {
@@ -511,12 +835,14 @@ impl<'a> Engine<'a> {
     }
 
     /// Names a piece of code may write: assigned, borrowed `&mut`, or
-    /// used as a method receiver. Deliberately blunt (GUARD_ELISION's
+    /// used as a method receiver, plus whatever a closure writes when
+    /// the code makes a call. Deliberately blunt (GUARD_ELISION's
     /// rule): a name counted by mistake only costs precision.
     fn written_names(&self, roots: &[ExprRef]) -> HashSet<DefaultSymbol> {
         let mut out = HashSet::default();
         let mut stack: Vec<ExprRef> = roots.to_vec();
         let mut seen: HashSet<ExprRef> = HashSet::default();
+        let mut calls = false;
         while let Some(e) = stack.pop() {
             if !seen.insert(e) {
                 continue;
@@ -534,11 +860,39 @@ impl<'a> Engine<'a> {
                     }
                 }
                 Expr::MethodCall(recv, ..) | Expr::BuiltinMethodCall(recv, ..) => {
+                    calls = true;
                     if let Some(Expr::Identifier(n)) = self.expr(recv) {
                         out.insert(*n);
                     }
                 }
+                Expr::Call(..) | Expr::AssociatedFunctionCall(..) => calls = true,
                 _ => {}
+            }
+            self.children(expr, &mut stack);
+        }
+        if calls {
+            out.extend(self.closure_writes.iter().copied());
+        }
+        out
+    }
+
+    /// Names written inside any closure of the body. A closure that
+    /// shares its captures (CLOSURE-CAPTURE) writes them when called,
+    /// and the encoder cannot tell which call runs it.
+    fn closure_written_names(&self, body: StmtRef) -> HashSet<DefaultSymbol> {
+        let mut out = HashSet::default();
+        let mut stack = Vec::new();
+        if let Some(stmt) = self.stmt(&body) {
+            stmt_children(stmt, &mut stack);
+        }
+        let mut seen: HashSet<ExprRef> = HashSet::default();
+        while let Some(e) = stack.pop() {
+            if !seen.insert(e) {
+                continue;
+            }
+            let Some(expr) = self.expr(&e) else { continue };
+            if let Expr::Closure { body, .. } = expr {
+                out.extend(self.written_names(&[*body]));
             }
             self.children(expr, &mut stack);
         }
@@ -547,16 +901,6 @@ impl<'a> Engine<'a> {
 
     /// Sub-expressions of `expr`, statements included.
     fn children(&self, expr: &Expr, out: &mut Vec<ExprRef>) {
-        let stmt_exprs = |s: &StmtRef, out: &mut Vec<ExprRef>| {
-            if let Some(stmt) = self.stmt(s) {
-                match stmt {
-                    Stmt::Expression(e) | Stmt::Val(_, _, e) | Stmt::Var(_, _, Some(e)) | Stmt::Return(Some(e)) => out.push(*e),
-                    Stmt::For(_, _, a, b, c) => out.extend([*a, *b, *c]),
-                    Stmt::While(_, a, b) => out.extend([*a, *b]),
-                    _ => {}
-                }
-            }
-        };
         match expr {
             Expr::Assign(a, b) | Expr::Binary(_, a, b) | Expr::Range(a, b) | Expr::With(a, b) => out.extend([*a, *b]),
             Expr::IfElifElse(c, t, elifs, e) => {
@@ -568,7 +912,9 @@ impl<'a> Engine<'a> {
             Expr::Unary(_, a) | Expr::FieldAccess(a, _) | Expr::TupleAccess(a, _) | Expr::Cast(a, _) => out.push(*a),
             Expr::Block(stmts) => {
                 for s in stmts {
-                    stmt_exprs(s, out);
+                    if let Some(stmt) = self.stmt(s) {
+                        stmt_children(stmt, out);
+                    }
                 }
             }
             Expr::ExprList(v) | Expr::ArrayLiteral(v) | Expr::TupleLiteral(v) | Expr::BuiltinCall(_, v)
@@ -625,7 +971,7 @@ impl<'a> Engine<'a> {
         self.cap(out)
     }
 
-    fn eval_inner(&mut self, mut st: State, e: &ExprRef) -> Vec<(State, Sym)> {
+    fn eval_inner(&mut self, st: State, e: &ExprRef) -> Vec<(State, Sym)> {
         let e = *e;
         let Some(expr) = self.expr(&e) else { return vec![(st, Sym::Unknown)] };
         let one = |st: State, v: Sym| vec![(st, v)];
@@ -645,7 +991,10 @@ impl<'a> Engine<'a> {
                 let v = st.lookup(*name).cloned().unwrap_or(Sym::Unknown);
                 one(st, v)
             }
-            Expr::Block(stmts) => self.eval_block(st, stmts),
+            Expr::Block(stmts) => match self.quantifier(stmts) {
+                Some(q) => self.eval_quantifier(st, stmts, q),
+                None => self.eval_block(st, stmts),
+            },
             Expr::With(_, body) => self.eval(st, body),
             Expr::Binary(op, l, r) => self.eval_binary(st, e, op, *l, *r),
             Expr::Unary(op, inner) => {
@@ -706,7 +1055,28 @@ impl<'a> Engine<'a> {
                     Some(Expr::ExprList(v)) => v.clone(),
                     _ => vec![*args],
                 };
-                let written = self.mut_borrowed(&arg_list);
+                if self.name_of(callee).starts_with(frontend::ast::VERIFY_ANY_PREFIX) {
+                    let ty = self.fn_returns.get(&callee).cloned().unwrap_or(TypeDecl::Unknown);
+                    let v = self.fresh_for_type(&ty);
+                    let mut st = st;
+                    if let Sym::Int { t, .. } | Sym::Bool(t) = &v {
+                        st.draws.push(Draw { term: t.clone(), ty, name: None });
+                    }
+                    return vec![(st, v)];
+                }
+                if let Some(f) = self.inlinable(callee) {
+                    let written = self.mut_borrowed(&arg_list);
+                    let mut out = Vec::new();
+                    for (s, vals) in self.eval_seq(st, &arg_list) {
+                        for (mut r, v) in self.inline_call(s, e, &f, vals) {
+                            self.havoc(&mut r, &written);
+                            out.push((r, v));
+                        }
+                    }
+                    return out;
+                }
+                let mut written = self.mut_borrowed(&arg_list);
+                written.extend(self.closure_writes.iter().copied());
                 let ret = self.fn_returns.get(&callee).cloned();
                 self.eval_seq(st, &arg_list)
                     .into_iter()
@@ -720,25 +1090,7 @@ impl<'a> Engine<'a> {
                     })
                     .collect()
             }
-            Expr::BuiltinCall(func, args) => {
-                let func = func.clone();
-                let args = args.clone();
-                let results = self.eval_seq(st, &args);
-                match func {
-                    // Diverges: nothing after it on this path runs.
-                    BuiltinFunction::Panic => Vec::new(),
-                    BuiltinFunction::Assert => results
-                        .into_iter()
-                        .map(|(mut s, vals)| {
-                            if let Some(Sym::Bool(t)) = vals.first() {
-                                s.assume(t);
-                            }
-                            (s, Sym::Unknown)
-                        })
-                        .collect(),
-                    _ => results.into_iter().map(|(s, _)| (s, Sym::Unknown)).collect(),
-                }
-            }
+            Expr::BuiltinCall(func, args) => self.eval_builtin(st, e, func.clone(), args.clone()),
             Expr::MethodCall(recv, _, args) | Expr::BuiltinMethodCall(recv, _, args) => {
                 let mut all = vec![*recv];
                 all.extend(args.iter().copied());
@@ -746,6 +1098,7 @@ impl<'a> Engine<'a> {
                 if let Some(Expr::Identifier(n)) = self.expr(recv) {
                     written.insert(*n);
                 }
+                written.extend(self.closure_writes.iter().copied());
                 self.eval_seq(st, &all)
                     .into_iter()
                     .map(|(mut s, _)| {
@@ -754,11 +1107,21 @@ impl<'a> Engine<'a> {
                     })
                     .collect()
             }
-            Expr::AssociatedFunctionCall(_, _, args)
-            | Expr::ExprList(args)
-            | Expr::TupleLiteral(args) => {
+            Expr::AssociatedFunctionCall(module, name, args) => {
                 let args = args.clone();
-                let written = self.mut_borrowed(&args);
+                if let Some(f) = self.inlinable_qualified(*module, *name) {
+                    let written = self.mut_borrowed(&args);
+                    let mut out = Vec::new();
+                    for (s, vals) in self.eval_seq(st, &args) {
+                        for (mut r, v) in self.inline_call(s, e, &f, vals) {
+                            self.havoc(&mut r, &written);
+                            out.push((r, v));
+                        }
+                    }
+                    return out;
+                }
+                let mut written = self.mut_borrowed(&args);
+                written.extend(self.closure_writes.iter().copied());
                 self.eval_seq(st, &args)
                     .into_iter()
                     .map(|(mut s, _)| {
@@ -766,6 +1129,10 @@ impl<'a> Engine<'a> {
                         (s, Sym::Unknown)
                     })
                     .collect()
+            }
+            Expr::ExprList(args) | Expr::TupleLiteral(args) => {
+                let args = args.clone();
+                self.eval_seq(st, &args).into_iter().map(|(s, _)| (s, Sym::Unknown)).collect()
             }
             Expr::ArrayLiteral(items) => {
                 let items = items.clone();
@@ -839,20 +1206,21 @@ impl<'a> Engine<'a> {
                         let mut a = s.clone();
                         a.scopes.push(HashMap::default());
                         self.bind_pattern(&mut a, &arm.pattern, &value);
-                        let mut guarded = vec![(a, Sym::Unknown)];
+                        let mut guarded = vec![a];
                         if let Some(g) = arm.guard {
+                            let base = guarded.pop().expect("one state");
                             guarded = self
-                                .eval(guarded.pop().unwrap().0, &g)
+                                .eval(base, &g)
                                 .into_iter()
                                 .map(|(mut s, v)| {
                                     if let Sym::Bool(t) = &v {
                                         s.assume(t);
                                     }
-                                    (s, Sym::Unknown)
+                                    s
                                 })
                                 .collect();
                         }
-                        for (g, _) in guarded {
+                        for g in guarded {
                             for (mut r, v) in self.eval(g, &arm.body) {
                                 r.scopes.pop();
                                 out.push((r, v));
@@ -868,10 +1236,151 @@ impl<'a> Engine<'a> {
             }
             // Closures run elsewhere; floats, strings and the rest are
             // values the encoder does not follow.
-            _ => {
-                let _ = &mut st;
-                one(st, Sym::Unknown)
+            _ => one(st, Sym::Unknown),
+        }
+    }
+
+    fn is_any_call(&self, e: &ExprRef) -> bool {
+        matches!(self.expr(e), Some(Expr::Call(f, _))
+            if self.name_of(*f).starts_with(frontend::ast::VERIFY_ANY_PREFIX))
+    }
+
+    /// The function a call to `callee` runs, when its body can be
+    /// followed in place: known, not already being inlined (recursion),
+    /// not too deep, and without closures (whose writes the encoder
+    /// could not see).
+    fn inlinable(&self, callee: DefaultSymbol) -> Option<Rc<Function>> {
+        let f = self.callees.get(&callee)?;
+        self.inlinable_function(f)
+    }
+
+    fn inlinable_qualified(&self, module: DefaultSymbol, name: DefaultSymbol) -> Option<Rc<Function>> {
+        let f = self.qualified.get(&(module, name))?;
+        self.inlinable_function(f)
+    }
+
+    fn inlinable_function(&self, f: &Rc<Function>) -> Option<Rc<Function>> {
+        const MAX_INLINE_DEPTH: usize = 4;
+        if self.inline_stack.len() >= MAX_INLINE_DEPTH || self.inline_stack.contains(&f.name) {
+            return None;
+        }
+        if !self.closure_written_names(f.code).is_empty() || self.has_closure(f.code) {
+            return None;
+        }
+        Some(f.clone())
+    }
+
+    fn has_closure(&self, body: StmtRef) -> bool {
+        let mut stack = Vec::new();
+        if let Some(stmt) = self.stmt(&body) {
+            stmt_children(stmt, &mut stack);
+        }
+        let mut seen: HashSet<ExprRef> = HashSet::default();
+        while let Some(e) = stack.pop() {
+            if !seen.insert(e) {
+                continue;
             }
+            let Some(expr) = self.expr(&e) else { continue };
+            if matches!(expr, Expr::Closure { .. }) {
+                return true;
+            }
+            self.children(expr, &mut stack);
+        }
+        false
+    }
+
+    /// Run `f`'s body in place of the call at `site`, with the
+    /// arguments' values: its own scope (the caller's names are not
+    /// visible), its `requires` as a goal of this call, every way out
+    /// (`return` too) a result.
+    fn inline_call(&mut self, st: State, site: ExprRef, f: &Rc<Function>, args: Vec<Sym>) -> Vec<(State, Sym)> {
+        let mut cs = st;
+        let caller_scopes = std::mem::replace(&mut cs.scopes, vec![HashMap::default()]);
+        for ((name, ty), value) in f.parameter.iter().zip(args) {
+            let value = match value {
+                Sym::Unknown => self.fresh_for_type(ty),
+                v => v,
+            };
+            cs.declare(*name, value);
+        }
+        for clause in &f.requires {
+            let results = self.eval_quiet(cs.clone(), clause);
+            match results.as_slice() {
+                [(_, Sym::Bool(t))] => {
+                    let t = t.to_string();
+                    self.obligate(&mut cs, site, GoalKind::CallRequires(f.name), format!("(not {t})"));
+                }
+                _ if self.collecting => self.push_obligation(&cs, site, GoalKind::CallRequires(f.name), None),
+                _ => {}
+            }
+        }
+        let saved_returns = std::mem::take(&mut self.returns);
+        let saved_frames = std::mem::take(&mut self.frames);
+        self.inline_stack.push(f.name);
+        let mut ends = self.exec_stmt(cs, &f.code);
+        ends.append(&mut self.returns);
+        self.inline_stack.pop();
+        self.frames = saved_frames;
+        self.returns = saved_returns;
+        let ret = f.return_type.clone();
+        let ends = self.cap(ends);
+        ends.into_iter()
+            .map(|(mut s, v)| {
+                s.scopes = caller_scopes.clone();
+                let v = match (v, &ret) {
+                    (Sym::Unknown, Some(ty)) => self.fresh_for_type(ty),
+                    (v, _) => v,
+                };
+                (s, v)
+            })
+            .collect()
+    }
+
+    fn eval_builtin(
+        &mut self,
+        st: State,
+        site: ExprRef,
+        func: BuiltinFunction,
+        args: Vec<ExprRef>,
+    ) -> Vec<(State, Sym)> {
+        match func {
+            // Diverges: nothing after it on this path runs.
+            BuiltinFunction::Panic => {
+                self.eval_seq(st, &args);
+                Vec::new()
+            }
+            BuiltinFunction::Assert => {
+                let Some(cond) = args.first().copied() else { return vec![(st, Sym::Unknown)] };
+                let argument_check = self.argument_checks.contains(&site);
+                self.eval(st, &cond)
+                    .into_iter()
+                    .map(|(mut s, v)| {
+                        match &v {
+                            Sym::Bool(t) if argument_check => s.assume(t),
+                            Sym::Bool(t) => self.obligate(&mut s, site, GoalKind::Assert, format!("(not {t})")),
+                            _ if self.collecting => self.push_obligation(&s, site, GoalKind::Assert, None),
+                            _ => {}
+                        }
+                        (s, Sym::Unknown)
+                    })
+                    .collect()
+            }
+            BuiltinFunction::LoopInvariant => {
+                let Some(cond) = args.first().copied() else { return vec![(st, Sym::Unknown)] };
+                let kind = self.invariant_kind;
+                self.eval(st, &cond)
+                    .into_iter()
+                    .map(|(mut s, v)| {
+                        match &v {
+                            Sym::Bool(t) => self.obligate(&mut s, site, kind, format!("(not {t})")),
+                            _ if self.collecting => self.push_obligation(&s, site, kind, None),
+                            _ => {}
+                        }
+                        (s, Sym::Bool(Rc::from("true")))
+                    })
+                    .collect()
+            }
+            _ => self.eval_seq(st, &args).into_iter().map(|(s, _)| (s, Sym::Unknown)).collect(),
         }
     }
 
@@ -890,6 +1399,77 @@ impl<'a> Engine<'a> {
             s.scopes.pop();
         }
         acc
+    }
+
+    /// The block the parser makes of `forall i in lo..hi { body }`
+    /// (SMT §12): `(universal, var, lo, hi, body)`.
+    fn quantifier(&self, stmts: &[StmtRef]) -> Option<(bool, DefaultSymbol, ExprRef, ExprRef, ExprRef)> {
+        let [decl, lp, _] = stmts else { return None };
+        let Some(Stmt::Var(flag, _, _)) = self.stmt(decl) else { return None };
+        let name = self.name_of(*flag);
+        let universal = if name.starts_with("__forall_") {
+            true
+        } else if name.starts_with("__exists_") {
+            false
+        } else {
+            return None;
+        };
+        let Some(Stmt::For(None, var, lo, hi, loop_body)) = self.stmt(lp) else { return None };
+        let Some(Expr::Block(inner)) = self.expr(loop_body) else { return None };
+        let [test] = inner.as_slice() else { return None };
+        let Some(Stmt::Expression(test)) = self.stmt(test) else { return None };
+        let Some(Expr::IfElifElse(body, ..)) = self.expr(test) else { return None };
+        Some((universal, *var, *lo, *hi, *body))
+    }
+
+    /// A quantifier's value as an SMT quantifier. The loop the parser
+    /// wrote is still run for its goals (a trap in the body is a trap),
+    /// but its value would be unknown after the loop.
+    fn eval_quantifier(
+        &mut self,
+        st: State,
+        stmts: &[StmtRef],
+        (universal, var, lo, hi, body): (bool, DefaultSymbol, ExprRef, ExprRef, ExprRef),
+    ) -> Vec<(State, Sym)> {
+        if self.collecting {
+            self.eval_block(st.clone(), stmts);
+        }
+        let mut out = Vec::new();
+        for (s, vals) in self.eval_seq(st, &[lo, hi]) {
+            let (Sym::Int { w, signed, t: lo_t }, Sym::Int { t: hi_t, .. }) = (&vals[0], &vals[1]) else {
+                let v = self.fresh_bool();
+                out.push((s, v));
+                continue;
+            };
+            let (w, signed) = (*w, *signed);
+            let bound = format!("q{}", self.fresh);
+            self.fresh += 1;
+            let mut inner = s.clone();
+            inner.scopes.push(HashMap::default());
+            inner.declare(var, Sym::Int { w, signed, t: Rc::from(bound.as_str()) });
+            let before = self.fresh;
+            let results = self.eval_quiet(inner, &body);
+            // A fresh value made inside the body would be one value for
+            // every `i`; the quantifier cannot be read from it.
+            let term = match results.as_slice() {
+                [(_, Sym::Bool(t))] if self.fresh == before => {
+                    let (le, lt) = if signed { ("bvsle", "bvslt") } else { ("bvule", "bvult") };
+                    let range = format!("(and ({le} {lo_t} {bound}) ({lt} {bound} {hi_t}))");
+                    Some(if universal {
+                        format!("(forall (({bound} (_ BitVec {w}))) (=> {range} {t}))")
+                    } else {
+                        format!("(exists (({bound} (_ BitVec {w}))) (and {range} {t}))")
+                    })
+                }
+                _ => None,
+            };
+            let v = match term {
+                Some(t) => Sym::Bool(t.into()),
+                None => self.fresh_bool(),
+            };
+            out.push((s, v));
+        }
+        out
     }
 
     fn eval_if(&mut self, st: State, branches: &[(ExprRef, ExprRef)], els: ExprRef) -> Vec<(State, Sym)> {
@@ -999,7 +1579,7 @@ impl<'a> Engine<'a> {
         } else {
             format!("(bvuge {t} {n})")
         };
-        self.obligate(st, site, TrapKind::IndexOutOfBounds, cond);
+        self.obligate(st, site, GoalKind::IndexOutOfBounds, cond);
     }
 
     fn cast(&mut self, v: Sym, ty: &TypeDecl) -> Sym {
@@ -1033,9 +1613,9 @@ impl<'a> Engine<'a> {
         out
     }
 
-    /// `&&` / `||` evaluate the right side only on some paths, so a trap
-    /// there is guarded by the left side. Split when searching for
-    /// traps; read as one formula inside `requires`.
+    /// `&&` / `||` evaluate the right side only on some paths, so a goal
+    /// there is guarded by the left side. Split when collecting goals;
+    /// read as one formula otherwise.
     fn eval_logical(&mut self, st: State, op: &Operator, l: ExprRef, r: ExprRef) -> Vec<(State, Sym)> {
         let and = matches!(op, Operator::LogicalAnd);
         let mut out = Vec::new();
@@ -1053,7 +1633,7 @@ impl<'a> Engine<'a> {
                         Sym::Bool(rt) => {
                             Sym::Bool(format!("({} {lt} {rt})", if and { "and" } else { "or" }).into())
                         }
-                        _ => Sym::Unknown,
+                        _ => self.fresh_bool(),
                     };
                     out.push((s2, v));
                 }
@@ -1090,17 +1670,17 @@ impl<'a> Engine<'a> {
                     IMul => int(format!("(bvmul {x} {y})")),
                     ISub => {
                         if !signed {
-                            self.obligate(st, site, TrapKind::Underflow, format!("(bvult {x} {y})"));
+                            self.obligate(st, site, GoalKind::Underflow, format!("(bvult {x} {y})"));
                         }
                         int(format!("(bvsub {x} {y})"))
                     }
                     IDiv | IMod => {
-                        self.obligate(st, site, TrapKind::DivByZero, format!("(= {y} {})", lit(0, w)));
+                        self.obligate(st, site, GoalKind::DivByZero, format!("(= {y} {})", lit(0, w)));
                         if signed {
                             self.obligate(
                                 st,
                                 site,
-                                TrapKind::DivOverflow,
+                                GoalKind::DivOverflow,
                                 format!("(and (= {x} {}) (= {y} {}))", signed_min(w), lit(-1, w)),
                             );
                         }
@@ -1159,7 +1739,10 @@ impl<'a> Engine<'a> {
     ) -> Result<Outcome, String> {
         let mut findings: Vec<Finding> = Vec::new();
         let (mut proved, mut unknown, mut unconfirmed) = (0, 0, 0);
-        let mut confirmed: HashSet<(ExprRef, TrapKind)> = HashSet::default();
+        // Per goal: refuted, or the first reason it fell short.
+        let mut refuted: HashSet<(ExprRef, GoalKind)> = HashSet::default();
+        let mut short: HashMap<(ExprRef, GoalKind), &'static str> = HashMap::default();
+        let mut order: Vec<(ExprRef, GoalKind)> = Vec::new();
         let function_rc = self
             .program
             .function
@@ -1173,34 +1756,49 @@ impl<'a> Engine<'a> {
             solver.send(d)?;
         }
         for ob in &self.obligations {
-            if confirmed.contains(&(ob.site, ob.kind)) {
+            let key = (ob.site, ob.kind);
+            if !order.contains(&key) {
+                order.push(key);
+            }
+            if refuted.contains(&key) {
                 continue;
             }
+            let Some(cond) = &ob.cond else {
+                short.entry(key).or_insert("the condition could not be encoded");
+                continue;
+            };
             solver.push()?;
             for c in &ob.pc {
                 solver.send(&format!("(assert {c})"))?;
             }
-            solver.send(&format!("(assert {})", ob.cond))?;
-            for _ in 0..MODELS_PER_SITE {
+            solver.send(&format!("(assert {cond})"))?;
+            for attempt in 0..MODELS_PER_GOAL {
                 match solver.check_sat()? {
                     SatResult::Unsat => {
-                        proved += 1;
+                        if attempt == 0 {
+                            proved += 1;
+                        }
                         break;
                     }
                     SatResult::Unknown => {
                         unknown += 1;
+                        short.entry(key).or_insert("the solver gave up");
                         break;
                     }
                     SatResult::Sat => {}
                 }
-                let model = solver.get_values(&self.params)?;
+                let mut names = self.params.clone();
+                names.extend(ob.draws.iter().map(|d| d.term.to_string()));
+                let model = solver.get_values(&names)?;
                 let Some(args) = self.args_from_model(function, &model) else {
                     unconfirmed += 1;
+                    short.entry(key).or_insert("a candidate input could not be built");
                     break;
                 };
-                match self.replay(shared, &function_rc, &args) {
+                let draws = draw_values(&ob.draws, &model);
+                match self.replay(shared, &function_rc, &args, ob, &draws) {
                     Some((message, at)) => {
-                        confirmed.insert((ob.site, ob.kind));
+                        refuted.insert(key);
                         findings.push(Finding {
                             function: name.to_string(),
                             kind: ob.kind,
@@ -1213,6 +1811,13 @@ impl<'a> Engine<'a> {
                                 .map(|((p, _), v)| {
                                     (self.interner.resolve(*p).unwrap_or("?").to_string(), render(v))
                                 })
+                                .chain(ob.draws.iter().zip(&draws).enumerate().map(|(i, (d, v))| {
+                                    let name = match d.name {
+                                        Some(n) => self.interner.resolve(n).unwrap_or("?").to_string(),
+                                        None => format!("any #{}", i + 1),
+                                    };
+                                    (name, render(v))
+                                }))
                                 .collect(),
                             message,
                         });
@@ -1220,6 +1825,12 @@ impl<'a> Engine<'a> {
                     }
                     None => {
                         unconfirmed += 1;
+                        short.entry(key).or_insert(match ob.kind {
+                            GoalKind::InvariantKept => {
+                                "not inductive: an iteration from some state the invariant allows breaks it (strengthen the invariant)"
+                            }
+                            _ => "a counterexample exists, but running its inputs did not fail: a fact is missing (a loop invariant too weak, or a callee's result the encoder does not know)",
+                        });
                         // Ask for a different input next time.
                         let block: Vec<String> =
                             model.iter().map(|(n, v)| format!("(= {n} {v})")).collect();
@@ -1236,6 +1847,25 @@ impl<'a> Engine<'a> {
         if let Some(t) = solver.transcript() {
             eprintln!("--- SMT transcript after `{name}` ---\n{t}");
         }
+        let goals = order
+            .into_iter()
+            .map(|key| {
+                let status = if refuted.contains(&key) {
+                    GoalStatus::Refuted
+                } else if let Some(reason) = short.get(&key) {
+                    GoalStatus::Unproved(reason)
+                } else if self.truncated {
+                    GoalStatus::Unproved("some paths were not explored (budget)")
+                } else {
+                    GoalStatus::Proved
+                };
+                Goal {
+                    kind: key.1,
+                    site: self.program.location_pool.get_expr_location(&key.0).copied(),
+                    status,
+                }
+            })
+            .collect();
         Ok(Outcome {
             status: FunctionStatus::Analyzed {
                 sites: self.obligations.len(),
@@ -1243,6 +1873,7 @@ impl<'a> Engine<'a> {
                 unknown,
                 unconfirmed,
                 truncated: self.truncated,
+                goals,
             },
             findings,
         })
@@ -1274,13 +1905,19 @@ impl<'a> Engine<'a> {
     }
 
     /// Run the candidate on the tree-walker (the oracle). `Some` only
-    /// when it stopped with a RUNTIME-TRAP.
+    /// when it failed the way the goal says it can.
     fn replay(
         &self,
         shared: &crate::SharedRunData<'_>,
         function: &Rc<Function>,
         args: &[Value],
+        ob: &Obligation,
+        draws: &[Value],
     ) -> Option<(String, Option<SourceLocation>)> {
+        // Each `any()` takes the value, then a 7 ("the value itself",
+        // `core/std/testing.t`).
+        let queue: Vec<u64> = draws.iter().flat_map(|v| [raw_bits(v), 7]).collect();
+        crate::evaluation::extern_io::set_random_replay(queue);
         let outcome = crate::execute_function_with_values_shared(
             shared,
             self.interner,
@@ -1288,25 +1925,94 @@ impl<'a> Engine<'a> {
             args,
             Some(REPLAY_STEP_BUDGET),
         );
-        match outcome {
-            Err(InterpreterError::Panic { message, location, .. }) if is_trap_message(&message) => {
+        crate::evaluation::extern_io::set_random_replay(Vec::new());
+        let site = self.program.location_pool.get_expr_location(&ob.site);
+        let same_place = |at: &Option<SourceLocation>| match (at, site) {
+            (Some(a), Some(b)) => a.line == b.line && a.column == b.column,
+            _ => false,
+        };
+        match (outcome, ob.kind) {
+            (Err(InterpreterError::Panic { message, location, .. }), kind)
+                if !kind.is_contract() && is_trap_message(&message) =>
+            {
                 Some((message, location))
+            }
+            (Err(InterpreterError::Panic { message, location, .. }), GoalKind::Assert)
+                if same_place(&location) =>
+            {
+                Some((message, location))
+            }
+            (
+                Err(InterpreterError::Panic { message, location, .. }),
+                GoalKind::InvariantEntry | GoalKind::InvariantKept,
+            ) if message == compiler_ir::LOOP_INVARIANT_VIOLATION && same_place(&location) => {
+                Some((message, location))
+            }
+            (Err(InterpreterError::ContractViolation(v)), GoalKind::CallRequires(callee))
+                if v.kind == "requires" && v.function == self.name_of(callee) =>
+            {
+                let location = v.location;
+                Some((InterpreterError::ContractViolation(v).to_string(), location))
+            }
+            (Err(InterpreterError::ContractViolation(v)), GoalKind::Ensures(k))
+                if v.kind == "ensures" && v.clause_index == k =>
+            {
+                let location = v.location;
+                Some((InterpreterError::ContractViolation(v).to_string(), location))
             }
             _ => None,
         }
     }
 }
 
-fn int_type(w: u32, signed: bool) -> TypeDecl {
-    match (w, signed) {
-        (64, false) => TypeDecl::UInt64,
-        (64, true) => TypeDecl::Int64,
-        (32, false) => TypeDecl::UInt32,
-        (32, true) => TypeDecl::Int32,
-        (16, false) => TypeDecl::UInt16,
-        (16, true) => TypeDecl::Int16,
-        (8, false) => TypeDecl::UInt8,
-        _ => TypeDecl::Int8,
+/// The model's value for each draw, as the toylang value it stands for.
+fn draw_values(draws: &[Draw], model: &[(String, String)]) -> Vec<Value> {
+    draws
+        .iter()
+        .map(|d| {
+            let raw = model.iter().find(|(n, _)| **n == *d.term).map(|(_, v)| v.as_str()).unwrap_or("#x0");
+            if matches!(d.ty, TypeDecl::Bool) {
+                return Value::Bool(raw.trim() == "true");
+            }
+            let bits = solver::parse_bv(raw).unwrap_or(0);
+            match d.ty {
+                TypeDecl::UInt64 => Value::UInt64(bits as u64),
+                TypeDecl::Int64 => Value::Int64(bits as u64 as i64),
+                TypeDecl::UInt32 => Value::UInt32(bits as u32),
+                TypeDecl::Int32 => Value::Int32(bits as u32 as i32),
+                TypeDecl::UInt16 => Value::UInt16(bits as u16),
+                TypeDecl::Int16 => Value::Int16(bits as u16 as i16),
+                TypeDecl::UInt8 => Value::UInt8(bits as u8),
+                _ => Value::Int8(bits as u8 as i8),
+            }
+        })
+        .collect()
+}
+
+/// What `random()` must return for `__verify_any_*` to produce `v`
+/// (it truncates with `as`).
+fn raw_bits(v: &Value) -> u64 {
+    match v {
+        Value::Bool(b) => *b as u64,
+        Value::UInt64(x) => *x,
+        Value::Int64(x) => *x as u64,
+        Value::UInt32(x) => *x as u64,
+        Value::Int32(x) => *x as u32 as u64,
+        Value::UInt16(x) => *x as u64,
+        Value::Int16(x) => *x as u16 as u64,
+        Value::UInt8(x) => *x as u64,
+        Value::Int8(x) => *x as u8 as u64,
+        _ => 0,
+    }
+}
+
+/// Expressions a statement holds.
+fn stmt_children(stmt: &Stmt, out: &mut Vec<ExprRef>) {
+    match stmt {
+        Stmt::Expression(e) | Stmt::Val(_, _, e) | Stmt::Var(_, _, Some(e)) | Stmt::Return(Some(e)) => out.push(*e),
+        Stmt::For(_, _, a, b, c) => out.extend([*a, *b, *c]),
+        Stmt::While(_, a, b) => out.extend([*a, *b]),
+        _ => {}
     }
 }
 
@@ -1341,6 +2047,14 @@ fn place(program: &File, loc: &SourceLocation) -> serde_json::Value {
     })
 }
 
+fn place_text(program: &File, loc: Option<&SourceLocation>) -> String {
+    loc.map(|l| {
+        let p = place(program, l);
+        format!("{}:{}:{}", p["file"].as_str().unwrap_or("?"), p["line"], p["column"])
+    })
+    .unwrap_or_else(|| "?".to_string())
+}
+
 impl VerifyReport {
     pub fn to_json(&self, program: &File) -> serde_json::Value {
         let findings: Vec<serde_json::Value> = self
@@ -1353,6 +2067,7 @@ impl VerifyReport {
                     "severity": "warning",
                     "function": f.function,
                     "kind": f.kind.slug(),
+                    "goal": f.kind.name(),
                     "at": site,
                     "stopped_at": f.at.as_ref().map(|l| place(program, l)),
                     "inputs": f.inputs.iter().map(|(n, v)| serde_json::json!({"name": n, "value": v})).collect::<Vec<_>>(),
@@ -1364,10 +2079,30 @@ impl VerifyReport {
             .functions
             .iter()
             .map(|r| match &r.status {
-                FunctionStatus::Analyzed { sites, proved, unknown, unconfirmed, truncated } => serde_json::json!({
-                    "function": r.function, "status": "analyzed", "sites": sites, "proved": proved,
-                    "unknown": unknown, "unconfirmed": unconfirmed, "truncated": truncated,
-                }),
+                FunctionStatus::Analyzed { sites, proved, unknown, unconfirmed, truncated, goals } => {
+                    let goals: Vec<serde_json::Value> = goals
+                        .iter()
+                        .map(|g| {
+                            let (status, reason) = match g.status {
+                                GoalStatus::Proved => ("proved", None),
+                                GoalStatus::Refuted => ("refuted", None),
+                                GoalStatus::Unproved(r) => ("unproved", Some(r)),
+                            };
+                            serde_json::json!({
+                                "kind": g.kind.slug(),
+                                "goal": g.kind.name(),
+                                "at": g.site.as_ref().map(|l| place(program, l)),
+                                "status": status,
+                                "reason": reason,
+                            })
+                        })
+                        .collect();
+                    serde_json::json!({
+                        "function": r.function, "status": "analyzed", "sites": sites, "proved": proved,
+                        "unknown": unknown, "unconfirmed": unconfirmed, "truncated": truncated,
+                        "goals": goals,
+                    })
+                }
                 FunctionStatus::Skipped(reason) => serde_json::json!({
                     "function": r.function, "status": "skipped", "reason": reason,
                 }),
@@ -1380,23 +2115,15 @@ impl VerifyReport {
         })
     }
 
-    /// One line per finding (`file:line:col: warning E0051 ...`), then a
-    /// summary.
+    /// One line per failure (`file:line:col: warning E0051 ...`) and one
+    /// per contract the user wrote, proved or not ([`summary`] ends it).
     pub fn to_text(&self, program: &File) -> String {
         let mut out = String::new();
         for f in &self.findings {
-            let at = f
-                .site
-                .as_ref()
-                .or(f.at.as_ref())
-                .map(|l| {
-                    let p = place(program, l);
-                    format!("{}:{}:{}", p["file"].as_str().unwrap_or("?"), p["line"], p["column"])
-                })
-                .unwrap_or_else(|| "?".to_string());
             let inputs: Vec<String> = f.inputs.iter().map(|(n, v)| format!("{n} = {v}")).collect();
             out.push_str(&format!(
-                "{at}: warning {}: `{}` can trap: {} when {}\n    replayed: {}\n",
+                "{}: warning {}: `{}` fails: {} when {}\n    replayed: {}\n",
+                place_text(program, f.site.as_ref().or(f.at.as_ref())),
                 frontend::diagnostic::codes::TRAP_REACHABLE,
                 f.function,
                 f.kind.name(),
@@ -1404,13 +2131,54 @@ impl VerifyReport {
                 f.message,
             ));
         }
-        let analyzed = self.functions.iter().filter(|r| matches!(r.status, FunctionStatus::Analyzed { .. })).count();
-        let skipped = self.functions.len() - analyzed;
-        out.push_str(&format!(
-            "toy verify: {analyzed} function(s) analyzed, {skipped} skipped, {} trap(s) found ({})\n",
-            self.findings.len(),
-            self.solver,
-        ));
+        for r in &self.functions {
+            let FunctionStatus::Analyzed { goals, .. } = &r.status else { continue };
+            for g in goals.iter().filter(|g| g.kind.is_contract()) {
+                let at = place_text(program, g.site.as_ref());
+                match g.status {
+                    GoalStatus::Proved => {
+                        out.push_str(&format!("{at}: proved: {} of `{}`\n", g.kind.name(), r.function));
+                    }
+                    GoalStatus::Unproved(reason) => {
+                        out.push_str(&format!(
+                            "{at}: not proved: {} of `{}`: {reason}\n",
+                            g.kind.name(),
+                            r.function
+                        ));
+                    }
+                    GoalStatus::Refuted => {}
+                }
+            }
+        }
         out
     }
+}
+
+/// The last line of `toy verify`'s text report, over every program it
+/// looked at (the entry and each `tests/*.t`).
+pub fn summary(reports: &[VerifyReport]) -> String {
+    let (mut analyzed, mut skipped, mut found, mut proved, mut unproved) = (0, 0, 0, 0, 0);
+    for r in reports {
+        found += r.findings.len();
+        for f in &r.functions {
+            match &f.status {
+                FunctionStatus::Analyzed { goals, .. } => {
+                    analyzed += 1;
+                    for g in goals.iter().filter(|g| g.kind.is_contract()) {
+                        match g.status {
+                            GoalStatus::Proved => proved += 1,
+                            GoalStatus::Unproved(_) => unproved += 1,
+                            GoalStatus::Refuted => {}
+                        }
+                    }
+                }
+                FunctionStatus::Skipped(_) => skipped += 1,
+            }
+        }
+    }
+    let solver = reports.first().map(|r| r.solver.as_str()).unwrap_or("no solver run");
+    format!(
+        "toy verify: {analyzed} function(s) analyzed, {skipped} skipped; {found} failure(s) found, \
+         {proved} contract(s) proved, {unproved} not proved ({solver})\n"
+    )
 }

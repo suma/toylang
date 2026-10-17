@@ -1,8 +1,10 @@
 # SMT — SMT ソルバで契約を静的に証明する
 
-> **状態: §10.3 の「panic に到達する入力の報告」だけ landing
-> (2026-10-17、`toy verify`、§11)。** 契約の証明 (S0〜S4) は未着手で、
-> 各段の着手条件を満たしてから進める (§8)。
+> **状態 (2026-10-17)**: `toy verify` が landing。trap に到達する入力の
+> 報告 (§11)、`ensures` / `assert` / ループの `invariant` / `forall`・
+> `exists` の証明と反例 (§12)、`verify` ブロック (§14)。検証を書く他の形
+> (型の不変条件・trait の法則・ghost) は §13 に選択肢として残す。§8 の
+> S2〜S4 (証明をコード生成に使う等) は未着手。
 >
 > 関連: [`GUARD_ELISION.md`](GUARD_ELISION.md) (事実の供給源と健全性)、
 > [`docs/design_by_contract.md`](../docs/design_by_contract.md) (契約の書き方)、
@@ -133,7 +135,7 @@ SMT を使わない (S2 以降も、ソルバが無ければ guard を消さな�
 | enum | tag の bitvector + variant ごとの payload 変数 |
 | 呼び出し | **callee の契約で要約する** (modular): 呼び出し点で `requires` を証明すべき条件として出し、戻り値は新しい変数として `ensures` を仮定する。body は見ない |
 | `old(e)` / `&mut self` | 入口の値のコピーと、呼び出し後の新しい変数 |
-| ループ | 書かれうる変数をループ後に未知の値にする (健全だが弱い)。ループ不変条件の構文は §9 の未決 2 |
+| ループ | 書かれうる変数をループ後に未知の値にする (健全だが弱い)。`invariant` があれば帰納法 (§12.3) |
 | `f64` / `f32` / `str` / `ptr` / heap 読み / closure / `dyn` / `extern` | **未知の値** (未解釈関数か自由変数)。これに依存する証明は unknown になる |
 
 **健全性の向き**: 符号化で迷ったら、**値を未知にする側に倒す**。
@@ -240,10 +242,9 @@ stamp にソルバのパスとバージョンを入れる。ソルバを入れ�
    反例が出る (例: 呼び出し元が 1 つしかなく、そこでは成り立つ)。
    modular な検証ではこれは正しい報告だが、利用者には煩い可能性がある。
    S0 で stdlib と example に掛けて件数を見てから決める
-2. **ループ不変条件の構文。** 無いとループを含む body の `ensures` は
-   ほぼ証明できない。`while cond invariant e { }` のような節を足すか、
-   S0 では「ループを含む body の `ensures` は unknown」と割り切るか。
-   足すなら `docs/language.md` と `--check` (不変条件も検査する) に波及する
+2. ~~**ループ不変条件の構文。**~~ **決着 (§12)**: `while cond invariant e { }`。
+   実行時はループの頭で検査し (`--release` で消える)、`toy verify` は
+   帰納法で扱う。`for` には付けない
 3. **既定で走らせるか。** `toy check` / `toy hook` / LSP に入れると LLM の
    ループで反例がすぐ返るが、ソルバの時間が毎回掛かる。S0 は
    `toy verify` だけにし、結果のキャッシュ (クエリのハッシュ + ソルバの
@@ -390,3 +391,238 @@ toy verify [PATH] [--stdlib] [--format=text|json]
 `instantiate_receiver` が使える)、呼び出しを callee の `ensures` で
 要約する (§4)、`toy fix` の `requires` 提案 (§10.3)、LSP / `toy check`
 への組み込み (§9 の未決 3)。
+
+## 12. 検証を関数の契約と本体に書く (2026-10-17)
+
+§11 の `toy verify` は「書かれたコードを走査してバグを探す」道具だった。
+SMT ソルバの本来の使い方は「仕様を書き、それが成り立つことを示す」こと
+で (Dafny / Verus / SPARK)、そのための書き場所を**関数の契約と本体**に
+広げた。他の書き場所は §13。
+
+### 12.1 原則 — 仕様は実行できる
+
+足した構文はどれも**3 バックエンドで実行できる**か、パーサで普通の
+コードに書き換わる。だから同じ仕様が「実行時の契約検査」「`--check` の
+プロパティテスト」「`toy verify` の証明」の 3 か所で同じ意味を持つ。
+実行できない仕様 (範囲の無い量化子、ghost) はテストで確かめられず、
+仕様自体の誤りに気づけないので入れない。
+
+### 12.2 足した構文
+
+| 構文 | 実行時 | `toy verify` |
+|---|---|---|
+| `forall i in a..b { e }` / `exists ...` (範囲つき、`to` も可) | パーサがフラグ変数 + `for` + `break` に書き換える | SMT の量化子 (`forall ((q (_ BitVec w))) ...`) |
+| `while c invariant I { }` (複数可) | パーサが頭を `__invariant(I) && c` に書き換える。`__invariant` は `BuiltinFunction::LoopInvariant` で、偽なら止め、真なら `true`。契約が無効なら評価しない | 帰納法 (12.3) |
+| `assert(c, ..)` (既存) | 従来どおり | 義務。ただし本体の先頭で引数だけを見るものは「引数の検査」として仮定する (12.4) |
+| `ensures` (既存) | 従来どおり | 全ての出口 (`return` も) で義務 |
+
+不変条件は**ループの頭**で検査する (入口・各周回の後 (`continue` も)・
+抜ける最後の判定)。本体の先頭ではない — 本体の先頭だと、条件で抜けた
+ときに「不変条件かつ条件が偽」が言えず、ループの後のコードを証明できない。
+`for` は専用の命令に落ちていて頭に検査を差し込む場所が無いので、
+`invariant` は `while` だけ (`for` に書くと `while` に直すよう言うエラー)。
+
+違反時の文言は `compiler_ir::LOOP_INVARIANT_VIOLATION` の 1 か所
+(`Contract violation: loop `invariant` evaluated to false`)。tree-walker は
+実行中の関数を知らないので、`requires` と違い関数名と引数の値は出さない。
+位置は破れた節を指す。
+
+### 12.3 `toy verify` での扱い
+
+義務 (goal) ごとに **proved / refuted / unproved** の 3 値で報告する
+(JSON は関数ごとの `goals`、text は利用者が書いた契約を 1 行ずつ)。
+
+- **proved**: 全経路で unsat、かつ探索が打ち切られていない
+- **refuted**: sat の入力を tree-walker で走らせ、その義務の形で失敗した
+  (trap の文言 / 同じ位置の assert / 同じ位置の不変条件 / 同じ番号の
+  `ensures` 違反)。E0051 で報告し exit 1
+- **unproved**: 理由つき。sat だが再実行で失敗しないときは
+  「事実が足りない (不変条件が弱い、callee の結果が分からない)」、
+  不変条件の保存なら「帰納的でない (強める)」
+
+ループに不変条件があるときは帰納法で扱う。
+
+1. 入口の状態で頭を評価する (不変条件が入口で成り立つか、の義務)
+2. 書かれうる名前を未知にした状態で、不変条件と条件を仮定して本体を
+   1 回通す。本体の終わりと `continue` の状態で頭を評価する (保たれるか、
+   の義務)
+3. ループの後は「不変条件かつ条件が偽」の状態と、`break` の状態
+
+不変条件の無いループは従来どおり (書かれうる名前を未知にするだけで、
+後には何も分からない)。
+
+健全性のために閉じた穴: 経路の打ち切りがあった関数は何も proved に
+しない。共有で捕捉する closure (CLOSURE-CAPTURE) が書く名前は、
+呼び出しのたびに未知にする。
+
+`sum_to` の例 (`docs/language.md`) で分かったこと: `2s + i == i*i` と
+`i <= n + 1` だけでは `ensures` が証明できない。ループの後に分かるのは
+`2s ≡ n(n+1) (mod 2^64)` までで、`s` には `2^63` ずれた解が残るため。
+`s <= i * i` を足すと証明できる。**bitvector の wrap を正しく扱うと、
+人が数学として書く不変条件では足りないことがある** — その差を反例で
+示せるのがこの道具の価値でもある。
+
+### 12.4 引数の検査としての `assert`
+
+stdlib に掛けると `clamp_*` (`assert(lo <= hi, ..)`) と `random_range`
+(`assert(lo < hi, ..)`) が反例つきで出た。これは呼び出し側の誤りを
+**どのビルドでも**止めるための検査で (`requires` は `--release` で
+消える)、`panic` と同じく意図した停止である。そこで「本体の先頭に並ぶ、
+引数とリテラルだけを読む `assert`」は義務にせず `requires` と同じく
+仮定する。`span(lo, hi)` の `assert(lo < hi)` の後の `hi - lo` は、
+これで underflow しないと証明される。
+
+### 12.5 実測
+
+release の `toy`、z3 5.3.1。stdlib 込み (256 関数中 82 を解析) で
+0.1 秒。§11 の trap に加えて新しく出た誤報は 0 (12.4 の後)。stdlib で
+唯一の `ensures` を持つ解析対象 `isqrt_u64` は unproved (ループに
+不変条件が無い)。
+
+## 13. 検証を書く他の場所 (選択肢、未着手)
+
+§12 は「関数の契約と本体」(下の A) を広げた。他に考えられる書き場所と
+その評価を残す。いずれも §12.1 の原則 (実行できる仕様) を守る形で書ける。
+
+| | 書く場所 | 例 | 向いているもの |
+|---|---|---|---|
+| A | 関数の契約と本体 (Dafny / Verus) | `requires` / `ensures` / `invariant` / `assert` | 個々の関数の正しさ — **§12 で landing** |
+| B | 同じファイルの検証ブロック (Kani) | `verify "名前" { any / assume / assert }` | 関数を組み合わせた性質、契約を書きにくいコード — **§14 で landing** (整数と bool まで) |
+| C | 型の不変条件 | `struct ... invariant self.len <= self.cap` | どの操作の後でも成り立つべきこと |
+| D | trait の法則 | `trait Ord { law transitive(a, b, c) { .. } }` | 全 impl が守るべき代数的な性質 |
+| E | 仕様専用のコード (ghost / lemma) | 実行されない補助変数、証明用の関数 | 難しい証明の補助 |
+| F | 別ファイル | `tests/*.t` / `*.spec.t` | 実装を汚したくないとき (B の置き場所として吸収できる) |
+
+コメントに仕様を書く JML 型は採らない (型検査されない仕様は腐る)。
+
+### 13.1 B — 検証ブロック (landing、§14。以下は検討時の記録)
+
+```toylang
+verify "push then pop returns the value" {
+    var r = Ring::new()
+    val x: u64 = any()
+    assume(x < 100u64)
+    r.push(x)
+    assert_eq(r.pop(), x)
+}
+```
+
+- `toy verify` では `any()` を記号的な変数にし、ループは決めた回数まで
+  展開して、`assert` の否定を問い合わせる (bounded model checking)。
+  不変条件などの補助が要らない
+- **`toy test` では `any()` が乱数を返す**ので、同じブロックがそのまま
+  プロパティテストになる。ソルバが無くても無駄にならない
+- 等価性の検査も書ける (`assert_eq(popcount_fast(x), popcount_naive(x))`)
+- `assume` は普通のコードに書けると危険なので、検証ブロックの中に限る
+- 一番大きい作業は**ヒープの表現**: `Vec` / `String` を扱うには `ptr` の
+  読み書きを SMT の配列理論で表す必要がある。最初は整数と固定長配列に
+  限り、`Vec` は後で
+- 次に入れるならこれ。`test` ブロックと同じ形 (contextual keyword、
+  ゼロ引数関数への lower) で入る
+
+### 13.2 C — 型の不変条件
+
+```toylang
+struct Ring { buf: [u64; 8], head: u64, len: u64 }
+    invariant self.head < 8u64 && self.len <= 8u64
+```
+
+- 実行時: 構築の直後と、`&mut self` の method の後で検査する
+  (`--release` で消える)
+- 証明: method ごとに「不変条件を仮定して始め、終わりで成り立つ」を
+  義務にする。`self.buf[tail]` の境界外が不変条件から証明できる
+- stdlib に効く (`Vec` / `String` の `len <= cap`)。一度書けば全利用者の
+  証明の前提になる
+- 論点: フィールドを直接書き換えるコード (`v.len = 3u64`) の扱い。
+  field visibility が未強制なので、method の外からの書き換えを
+  どう扱うかを決める必要がある。encoder が struct のフィールドを
+  追う必要もある (今は未知の値)
+
+### 13.3 D — trait の法則
+
+```toylang
+trait Ord {
+    fn lt(&self, other: &Self) -> bool
+    law irreflexive(a: Self) { !a.lt(&a) }
+    law transitive(a: Self, b: Self, c: Self) { !(a.lt(&b) && b.lt(&c)) || a.lt(&c) }
+}
+```
+
+- 実行時には走らない。`toy test` が各 impl に乱数を入れて検査し、
+  `toy verify` が impl ごとに証明する
+- `Ord` / `Eq` / `Add` の impl が法則を破ると `sort` や `binary_search`
+  が黙って誤答する。そこを一度に押さえられる
+- 前提: 引数が struct になるので、encoder が struct を扱えること
+  (B / C と同じ前提)
+
+### 13.4 E — ghost / lemma
+
+- 実行時に消える補助変数と、`ensures` を事実として使うための証明用関数
+- §12.1 の原則の例外 (実行できない仕様) を持ち込むので最後にする。
+  必要になる場面 (帰納法を手で回す証明) が実際に来てから
+
+### 13.5 順番
+
+B (整数と配列) → C と D (struct を encoder が追えるようになってから) →
+B にヒープ → E。構文を足すたびに `docs/language.md` とパーサに波及するが、
+§12 と同じく「パーサで普通の式とループに書き換える」方式ならバックエンドは
+知らなくて済む。
+
+## 14. 実装 — `verify` ブロック (2026-10-17)
+
+§13.1 の B を、整数と `bool` の範囲で入れた。
+
+```toylang
+verify "mid stays between its bounds" {
+    val a: u64 = any()
+    val b: u64 = any()
+    assume(a <= b)
+    val m = mid(a, b)
+    assert(a <= m && m <= b, "mid out of range")
+}
+```
+
+### 14.1 構文と実行時
+
+- `verify "name" { }` はトップレベルの contextual keyword。`any` /
+  `assume` はブロックの中でだけ意味を持つ (外では普通の名前)
+- `any()` の型は束縛の注釈から取る (`val x: u8 = any()`)。他の位置の
+  `any()` は「`val x: u64 = any()` と書け」というパースエラー。turbofish
+  (`any::<u64>()`) は入れていない — 普通の関数に型引数を渡す構文が無い
+- パーサが `__test_verify_N` というテスト関数に書き換える:
+  `__verify_seed(<名前の FNV-1a>)` + `@__verify_trial: for __verify_trial in 0..100 { 本体 }`。
+  `any()` は `__verify_any_<T>()` の呼び出し、`assume(c)` は
+  `if c { } else { continue @__verify_trial }`。テストなので `toy test` が
+  そのまま走らせ、バックエンドは何も知らない
+- `__verify_any_<T>` (`core/std/testing.t`) は乱数を **2 つ**引く: 値と
+  「どの種類か」(0〜7)。0〜4 は境界値 (0・1・最大、符号付きは -1・最小・
+  小さい負数)、残りは値そのもの。一様乱数は境界にほぼ当たらないため。
+  `abs8(-128)` はこれで `toy test` だけでも見つかる
+
+### 14.2 `toy verify` での扱い
+
+- `__verify_any_*` の呼び出しを記号的な入力 (`Draw`) にし、経路ごとに
+  引いた順に記録する。反例はモデルの値を `(値, 7)` の組で tree-walker の
+  乱数に流し込んで (`extern_io::set_random_replay`) 再実行する。7 は
+  「値そのもの」の目。報告の入力名は束縛の名前
+- **呼び出しのインライン展開**を入れた。検証ブロックは他の関数を呼んで
+  性質を確かめるので、戻り値を未知にしていては何も証明できない。展開は
+  呼ばれた側のスコープで行い (呼び出し側の名前は見えない)、深さ 4 まで、
+  再帰・closure を含む関数・名前が衝突する関数は従来どおり未知の値。
+  `module::f(..)` も引く。普通の関数の解析にも効く (精度が上がる)
+- **呼ばれた側の `requires` は呼び出し点の義務** (`call_requires`)。
+  `wrap_add(i, 1u64)` を `assume` なしで呼ぶと `i = 16` で破れると出る。
+  破れなかった経路では成り立つものとして続ける。§8 の S2 の前半
+  (呼び出し点で `requires` を証明する) をここで実質的に始めたことになる
+- 対象はエントリと `tests/*.t` (`toy test` と同じ探索)。各ファイルは
+  自分に書かれた関数だけを答えるので、共有のモジュールは 1 回だけ解析する
+
+### 14.3 残り
+
+- **ヒープ**: `Vec` / `String` を扱うには `ptr` の読み書きを SMT の
+  配列理論で表す必要がある。今は method 呼び出しの結果が未知なので、
+  `Vec` を使う性質は unproved になる
+- 失敗した試行の値を `toy test` の報告に出していない (どの `any()` が
+  何だったか)。`toy verify` なら出る
+- ループは展開せず、従来どおり書かれうる名前を未知にする。検証ブロックの
+  中のループで証明したければ `invariant` を書く

@@ -14,6 +14,8 @@
 ### 2026-10-17
 
 - **SMT-TRAP-REPORT — `toy verify` が、関数を trap させる入力 (符号なし減算・0 除算・`MIN / -1`・配列添字) を z3 で探し、tree-walker で再実行して確かめたものだけを E0051 (警告) で報告する。[`SMT.md`](SMT.md) §11**
+- **SMT-VERIFY-BLOCK — `verify "name" { val x: T = any()  assume(c)  assert(..) }`。`toy test` では境界値を混ぜた乱数で 100 回走るプロパティテスト、`toy verify` では記号的な入力で証明か反例。`toy verify` は呼ばれた関数をインライン展開し (requires は呼び出し点の義務)、`tests/*.t` も見る。[`SMT.md`](SMT.md) §14**
+- **SMT-CONTRACT-GOALS — `forall` / `exists` (範囲つき) と `while .. invariant ..` を追加 (パーサの書き換え、全レーンで実行、`--release` で不変条件は消える)。`toy verify` が `ensures` / `assert` / 不変条件を義務として proved / refuted / unproved で報告し、不変条件は帰納法で扱う。[`SMT.md`](SMT.md) §12**
 - **MIN-INDEX-NEGATE — tree-walker が `arr[i64::MIN]` の符号反転で overflow し、debug ビルドが Rust の panic で落ちていた (`toy verify` が発見)**
 
 ### 2026-10-13
@@ -768,10 +770,10 @@
 * **ビルドコマンド `toy`** — [`BUILD_TOOL.md`](BUILD_TOOL.md)。
   B0〜B4 は landing 済み (完了済み節)。残る B5 (マニフェストと依存) は
   依存が来るまで作らない。
-* **SMT ソルバによる契約の静的証明 (SMT)** — `toy verify` の trap 報告
-  (§10.3) は landing (完了済み節)。残りは契約: 外部プロセスの z3 に
-  SMT-LIB2 で問い合わせ、契約を proved / refuted (反例は
-  再実行で確認) / unknown に分ける。S0 (報告のみ) → S1 (`--check` の種) →
+* **SMT ソルバによる検証 (SMT)** — `toy verify` の trap 報告 (§11) と
+  契約・不変条件・量化子の証明 (§12)・`verify` ブロック (§14) は landing
+  (完了済み節)。残りは検証を書く他の場所 (型の不変条件・trait の法則、§13)、
+  ヒープ (`Vec` / `String`) の符号化、method への対応。以下は当初の段取り:S0 (報告のみ) → S1 (`--check` の種) →
   S2 (全呼び出し点で証明した `requires` で release でも guard 消去) →
   S3 (E0023 の含意判定・stdlib の `ensures`) → S4 (lowering 規則の検証)。
   [`SMT.md`](SMT.md)

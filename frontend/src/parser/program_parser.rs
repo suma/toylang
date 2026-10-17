@@ -282,6 +282,104 @@ impl<'a> Parser<'a> {
                 continue;
             }
 
+            // SMT §13.1: `verify "name" { body }`. Contextual like `test`:
+            // only this exact shape at top level. A test whose body runs
+            // `VERIFY_TRIALS` times, `any()` drawing a value each time and
+            // `assume(c)` skipping the trial, so `toy test` property-tests
+            // it; `toy verify` reads `any()` as "every value" instead.
+            //
+            //     __verify_seed(<hash of the name>)
+            //     @__verify_trial: for __verify_trial in 0u64..100u64 { body }
+            if matches!(self.peek(), Some(Kind::Identifier(s)) if s == "verify")
+                && matches!(self.peek_n(1), Some(Kind::String(_)))
+                && matches!(self.peek_n(2), Some(Kind::BraceOpen))
+            {
+                let start_pos = self.peek_position_n(0).unwrap().start;
+                let location = self.current_source_location();
+                out.saw_start(start_pos);
+                self.next(); // consume `verify`
+                let display_name = match self.peek() {
+                    Some(Kind::String(s)) => s.clone(),
+                    _ => unreachable!("peeked above"),
+                };
+                self.next(); // consume the name
+                let outer_function = self
+                    .current_function
+                    .replace(format!("verify \"{display_name}\""));
+                let outer_free = std::mem::replace(&mut self.current_function_is_free, true);
+                let outer_verify = std::mem::replace(&mut self.in_verify_block, true);
+                let body = super::expr::parse_block(self);
+                self.in_verify_block = outer_verify;
+                self.current_function = outer_function;
+                self.current_function_is_free = outer_free;
+                let body = body?;
+                if let Some((_, at)) = self.untyped_any.first().copied() {
+                    self.untyped_any.clear();
+                    let error = ParserError::generic_error(
+                        at,
+                        "`any()` takes its type from the binding it initialises: write \
+                         `val x: u64 = any()`"
+                            .to_string(),
+                    );
+                    self.report_error(error.clone());
+                    return Err(error);
+                }
+                let end_pos = self.declaration_end();
+                out.saw_end(end_pos);
+
+                // FNV-1a of the name: the same block draws the same
+                // values on every run and every backend.
+                let mut seed: u64 = 0xcbf29ce484222325;
+                for b in display_name.bytes() {
+                    seed = (seed ^ b as u64).wrapping_mul(0x100000001b3);
+                }
+                let seed_fn = self.string_interner.get_or_intern("__verify_seed");
+                let label = self.string_interner.get_or_intern(crate::ast::VERIFY_TRIAL_LABEL);
+                let b = &mut self.ast_builder;
+                let seed_lit = b.add_expr_with_location(Expr::UInt64(seed), Some(location));
+                let seed_call = b.call_expr(seed_fn, vec![seed_lit], Some(location));
+                let seed_stmt = b.expression_stmt(seed_call, Some(location));
+                let lo = b.add_expr_with_location(Expr::UInt64(0), Some(location));
+                let hi = b.add_expr_with_location(Expr::UInt64(crate::ast::VERIFY_TRIALS), Some(location));
+                let trials = b.for_stmt_with_label(Some(label), label, lo, hi, body, Some(location));
+                let whole = b.block_expr(vec![seed_stmt, trials], Some(location));
+
+                let fn_name = self.string_interner.get_or_intern(format!(
+                    "{}{}",
+                    crate::ast::VERIFY_FUNCTION_PREFIX,
+                    out.tests.len()
+                ));
+                out.functions.push(Rc::new(Function {
+                    node: Node::new(start_pos, end_pos),
+                    name: fn_name,
+                    generic_params: vec![],
+                    generic_bounds: rustc_hash::FxHashMap::default(),
+                    parameter: vec![],
+                    return_type: None,
+                    requires: vec![],
+                    ensures: vec![],
+                    ensures_kinds: vec![],
+                    never_allocates: false,
+                    const_fn: false,
+                    is_unsafe,
+                    old_exprs: vec![],
+                    code: self.ast_builder.expression_stmt(whole, Some(location)),
+                    is_extern: false,
+                    extern_link: None,
+                    visibility: Visibility::Private,
+                    module_path: None,
+                }));
+                out.tests.push(TestCase {
+                    name: display_name,
+                    function: fn_name,
+                    line: location.line,
+                    file: None,
+                    expect_panic: None,
+                    serial: false,
+                });
+                continue;
+            }
+
             let parsed = match self.peek() {
                 Some(Kind::Extern) => Some(self.parse_toplevel_extern_decl(&mut out, visibility, never_allocates, is_unsafe)),
                 Some(Kind::Function) => Some(self.parse_toplevel_function(&mut out, visibility, never_allocates, is_unsafe, const_fn)),

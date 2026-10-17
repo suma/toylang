@@ -712,6 +712,7 @@ impl EvaluationContext<'_> {
             | BuiltinFunction::Format => self.builtin_reflection(func, args),
             BuiltinFunction::Panic
             | BuiltinFunction::Assert
+            | BuiltinFunction::LoopInvariant
             | BuiltinFunction::Print
             | BuiltinFunction::Println
             | BuiltinFunction::EPrint
@@ -1585,6 +1586,26 @@ impl EvaluationContext<'_> {
             let msg_val = try_value!(Ok(msg_val));
             let message = msg_val.borrow().to_display_string(self.string_interner);
             Err(self.panic_error(message, site))
+        }
+
+        BuiltinFunction::LoopInvariant => {
+            Self::expect_args_named("invariant", args, &["cond"])?;
+            // Follows `ensures` (`INTERPRETER_CONTRACTS=pre|off` skip it).
+            if self.contract_mode.check_post {
+                let cond_val = self.evaluate(&args[0])?;
+                let cond_val = try_value!(Ok(cond_val));
+                let passed = cond_val
+                    .borrow()
+                    .try_unwrap_bool()
+                    .map_err(InterpreterError::ObjectError)?;
+                if !passed {
+                    return Err(self.panic_error(
+                        compiler_ir::LOOP_INVARIANT_VIOLATION.to_string(),
+                        site,
+                    ));
+                }
+            }
+            Ok(EvaluationResult::Value((Object::Bool(true)).into()))
         }
 
         BuiltinFunction::Print

@@ -156,10 +156,49 @@ fn parse_while_with_label(parser: &mut Parser, label: Option<DefaultSymbol>) -> 
     parser.push_context(crate::parser::core::ParseContext::Condition);
     let cond = super::expr::parse_logical_expr(parser)?;
     parser.pop_context();
+    let cond = parse_invariant_clauses(parser, cond)?;
 
     let (block, _) = parse_loop_body(parser, label, None)?;
     let location = parser.current_source_location();
     Ok(parser.ast_builder.while_stmt_with_label(label, cond, block, Some(location)))
+}
+
+/// SMT §12: `while COND invariant I1 invariant I2 { BODY }`.
+///
+/// The clauses are checked where the loop decides whether to go round
+/// again -- before the first iteration, after every iteration (also one
+/// left by `continue`), and on the way out -- so the head becomes
+///
+/// ```text
+/// __invariant(I1) && __invariant(I2) && COND
+/// ```
+///
+/// `__invariant` is `BuiltinFunction::LoopInvariant`: `true`, or a stop
+/// when its argument is false, and not evaluated when contracts are
+/// off. The backends see an ordinary `&&`.
+fn parse_invariant_clauses(parser: &mut Parser, cond: ExprRef) -> ParserResult<ExprRef> {
+    let mut checks = Vec::new();
+    while matches!(parser.peek(), Some(Kind::Identifier(s)) if s == "invariant") {
+        parser.next();
+        let at = parser.current_source_location();
+        parser.push_context(crate::parser::core::ParseContext::Condition);
+        let clause = super::expr::parse_logical_expr(parser);
+        parser.pop_context();
+        let clause = clause?;
+        checks.push(parser.ast_builder.builtin_call_expr(
+            BuiltinFunction::LoopInvariant,
+            vec![clause],
+            Some(at),
+        ));
+    }
+    let mut head = cond;
+    for check in checks.into_iter().rev() {
+        let at = parser.ast_builder.get_location_pool_mut().get_expr_location(&check).copied();
+        head = parser
+            .ast_builder
+            .add_expr_with_location(Expr::Binary(Operator::LogicalAnd, check, head), at);
+    }
+    Ok(head)
 }
 
 /// A loop's body, parsed with its frame on `loop_stack` so a `break`
@@ -479,6 +518,16 @@ fn parse_for_with_label(
                     let end = super::expr::parse_logical_expr(parser);
                     parser.pop_context();
                     let end = end?;
+                    if matches!(parser.peek(), Some(Kind::Identifier(s)) if s == "invariant") {
+                        let location = parser.current_source_location();
+                        return Err(reported(parser, ParserError::generic_error(
+                            location,
+                            "`invariant` is checked where a loop decides whether to go round \
+                             again, and a `for` loop has no such place; write the loop as \
+                             `while` (`var i = start` ... `while i < end invariant ..`)"
+                                .to_string(),
+                        )));
+                    }
                     let (block, _) = parse_loop_body(parser, label, None)?;
                     let stmt = parser.ast_builder.for_stmt_with_label(label, ident, start, end, block, Some(for_at));
                     if let Some(at) = parallel {
@@ -742,7 +791,7 @@ pub fn parse_var_def(parser: &mut Parser) -> ParserResult<StmtRef> {
             }
             let expr = expr?;
             parser.retarget_float_suffix(errors_before, &ty, expr);
-            Some(expr)
+            Some(type_any(parser, expr, &ty)?)
         }
         Some(Kind::NewLine) => None,
         _ => {
@@ -755,6 +804,38 @@ pub fn parse_var_def(parser: &mut Parser) -> ParserResult<StmtRef> {
     } else {
         Ok(parser.ast_builder.var_stmt(ident, Some(ty), rhs, Some(decl_location)))
     }
+}
+
+/// SMT §13.1: `val x: T = any()` in a `verify` block. The placeholder
+/// `any()` becomes `__verify_any_<T>()` (`core/std/testing.t`), which
+/// `toy test` runs as a draw and `toy verify` reads as a free value.
+fn type_any(parser: &mut Parser, expr: ExprRef, ty: &TypeDecl) -> ParserResult<ExprRef> {
+    let Some(i) = parser.untyped_any.iter().position(|(e, _)| *e == expr) else {
+        return Ok(expr);
+    };
+    let (_, location) = parser.untyped_any.remove(i);
+    let suffix = match ty {
+        TypeDecl::UInt64 => "u64",
+        TypeDecl::UInt32 => "u32",
+        TypeDecl::UInt16 => "u16",
+        TypeDecl::UInt8 => "u8",
+        TypeDecl::Int64 => "i64",
+        TypeDecl::Int32 => "i32",
+        TypeDecl::Int16 => "i16",
+        TypeDecl::Int8 => "i8",
+        TypeDecl::Bool => "bool",
+        other => {
+            return Err(reported(parser, ParserError::generic_error(
+                location,
+                format!(
+                    "`any()` makes integers and `bool` (u8..u64, i8..i64, bool), not `{other:?}`; \
+                     build other values from those"
+                ),
+            )));
+        }
+    };
+    let name = parser.string_interner.get_or_intern(format!("{}{suffix}", crate::ast::VERIFY_ANY_PREFIX));
+    Ok(parser.ast_builder.call_expr(name, vec![], Some(location)))
 }
 
 /// Internal tree shape used while desugaring `val (...) = expr`.

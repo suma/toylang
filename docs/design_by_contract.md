@@ -334,6 +334,51 @@ fn divide(a: i64, b: i64) -> i64
 
 ---
 
+## 量化子とループ不変条件 — `toy verify` で証明する
+
+`--check` が乱数で反例を探すのに対し、`toy verify` (SMT ソルバ) は
+**全入力について**確かめる。そのために書けるものが 2 つある
+(文法の正本は [`language.md`](language.md#quantifiers-and-loop-invariants))。
+
+```rust
+fn all_below(x: u64) -> bool
+    ensures result == (x > 3u64)
+{
+    forall i in 0u64..4u64 { i < x }             # 範囲つきの量化子 (exists も)
+}
+
+fn sum_to(n: u64) -> u64
+    requires n < 1000u64
+    ensures result == n * (n + 1u64) / 2u64
+{
+    var s = 0u64
+    var i = 0u64
+    while i <= n invariant 2u64 * s + i == i * i invariant i <= n + 1u64 invariant s <= i * i {
+        s = s + i
+        i = i + 1u64
+    }
+    s
+}
+```
+
+`toy verify` は契約ごとに `proved` / 反例つきの警告 (E0051) /
+`not proved: <理由>` を出す。読み方:
+
+- **`not proved: ... a fact is missing`** — ソルバの反例を実際に走らせても
+  失敗しなかった。たいていは**不変条件が弱い**。`sum_to` は最初の 2 つだけ
+  だとこれになる: ループの後に分かるのは `2s ≡ n(n+1) (mod 2^64)` までで、
+  `s` が `2^63` ずれた解を消せない。3 つ目の `s <= i * i` で証明が通る
+- **`not proved: not inductive`** — 不変条件は正しいが、「不変条件だけを
+  知っている任意の状態」から 1 周すると破れる。実際の実行では来ない状態
+  なので、それを除く条件を不変条件に足す
+- **不変条件はループの頭で検査される** (入口・各周回の後・抜ける判定)。
+  だから `i <= n` は抜ける直前 (`i == n + 1`) に破れる。書くときは
+  「抜けた後にも成り立つか」を考える
+- **関数の先頭の、引数だけを見る `assert`** は「呼び出し側の誤りを止める」
+  検査とみなされ、報告されない (`requires` と同じく仮定される)
+
+---
+
 ## 契約と性能
 
 `requires` が[実行時トラップ](language.md#runtime-traps)を排除している場合、

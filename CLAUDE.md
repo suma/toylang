@@ -41,6 +41,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 | allocator のリージョン脱出検査 | [`design-docs/REGIONS.md`](design-docs/REGIONS.md) |
 | 解放済みメモリの毒化・再利用検査モード (H0〜H5 landing) | [`design-docs/HEAP_CHECK.md`](design-docs/HEAP_CHECK.md) |
 | RUNTIME-TRAP guard をどう消しているか | [`design-docs/GUARD_ELISION.md`](design-docs/GUARD_ELISION.md) |
+| SMT ソルバの活用 (`toy verify` の trap 報告は landing、契約の証明は提案) | [`design-docs/SMT.md`](design-docs/SMT.md) |
 | 生成バイナリが太る理由 (`&mut self` の ABI) | [`design-docs/CODE_SIZE.md`](design-docs/CODE_SIZE.md) |
 | 配列 / Vec の layout (AoS / SoA) の設計 (Phase 0・2 landing 済み) | [`design-docs/DATA_ORIENTED.md`](design-docs/DATA_ORIENTED.md) |
 | Dict の hash 化 / `Set` / Deque / PQ / `Vec` 拡張の設計 (未実装) | [`design-docs/COLLECTIONS.md`](design-docs/COLLECTIONS.md) |
@@ -233,6 +234,10 @@ cargo run -q -p toy -- query type    main.t:7:13 main.t:12:9 [--in mypkg] [--for
 cargo run -q -p toy -- query def     main.t:9:20        # 名前 → 定義位置
 cargo run -q -p toy -- query refs    main.t:5:4         # 定義 → 参照一覧
 cargo run -q -p toy -- query callers twice --in mypkg   # / callees
+# 関数を trap させる入力 (符号なし減算・0 除算・`MIN / -1`・配列添字) を SMT ソルバ
+# (z3、`TOY_SMT_SOLVER` で差し替え) で探し、tree-walker で再実行して確かめたものだけを
+# E0051 (警告) で出す (SMT §11)。引数が整数 / bool の自由関数が対象。見つかれば exit 1
+cargo run -q -p toy -- verify mypkg [--stdlib] [--format=text|json]
 cargo run -q -p toy -- clean mypkg [--all] [--format=text|json]   # 出力を消す (--all は build/ ごと)
 cargo run -q -p toy -- version [-v] [--format=text|json]         # 各部の version / git rev / パス
 # パスが無い行は同じ行に色つきで警告する。stdlib の revision は実行時に

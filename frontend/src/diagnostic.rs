@@ -721,6 +721,10 @@ pub mod codes {
     /// another thread cannot.
     pub const SPAWN_BODY: &str = "E0050";
 
+    /// SMT §10.3: `toy verify` found inputs that make a function trap
+    /// (and ran them to see it). A warning: the program is well typed.
+    pub const TRAP_REACHABLE: &str = "E0051";
+
     /// Every code, in order. `crate::explain` is checked against this
     /// list by a test, so a new code cannot ship without prose.
     pub const ALL: &[&str] = &[
@@ -774,6 +778,7 @@ pub mod codes {
         FFI_ABI,
         AMBIGUOUS_NAME,
         SPAWN_BODY,
+        TRAP_REACHABLE,
     ];
 }
 

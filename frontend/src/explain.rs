@@ -96,6 +96,7 @@ const ENTRIES: &[Entry] = &[
     (codes::FFI_ABI, E0048),
     (codes::AMBIGUOUS_NAME, E0049),
     (codes::SPAWN_BODY, E0050),
+    (codes::TRAP_REACHABLE, E0051),
 ];
 
 const E0001: &str = "\
@@ -1294,6 +1295,42 @@ failure as a value — a `Result` — and look at it after `join`.
 The body may also not capture `self`, or anything whose type depends
 on a type parameter: bind what it needs to a `val` first, in a function
 that is not generic.";
+
+const E0051: &str = "\
+E0051: some input makes this function trap
+
+`toy verify` asks an SMT solver for inputs that reach a runtime trap --
+unsigned subtraction below zero, integer `/` or `%` by zero, signed
+`MIN / -1`, an array index out of bounds -- and then runs the function
+with them. Only inputs that really stopped the run are reported, with
+the values and the message the run stopped with:
+
+    fn average(total: u64, count: u64) -> u64 {
+        total / count                 # E0051: traps when count = 0u64
+    }
+
+    fn gap(a: u64, b: u64) -> u64 {
+        a - b                         # E0051: traps when a = 0u64, b = 1u64
+    }
+
+The function is not wrong to trap; the report says which callers it
+cannot serve. Three ways to answer it:
+
+    fn average(total: u64, count: u64) -> u64
+        requires count > 0u64         # make it the caller's job
+    { total / count }
+
+    fn gap(a: u64, b: u64) -> u64 {
+        if a < b { 0u64 } else { a - b }   # handle the input
+    }
+
+    fn gap(a: u64, b: u64) -> Option<u64> {
+        a.checked_sub(b)              # say so in the type
+    }
+
+Inputs that break the function's `requires` are never reported. Only
+functions whose parameters are all integers or `bool` are analysed;
+`toy verify --format=json` lists the others as skipped, with why.";
 
 const E0029: &str = "\
 E0029: a parallel loop body depends on the order of its iterations

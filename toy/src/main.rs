@@ -41,6 +41,9 @@ usage:
   toy run   [PATH] [--release] [--codegen=cranelift|llvm] [--backend aot|jit|vm|tree|all] [--heap-check=MODE] [--format=text|json] [-v] [-- ARGS...]
   toy check [PATH] [--backend aot|vm] [--profile=compile] [--format=text|json|short] [-v]
   toy fix   [PATH] [--dry-run] [--format=text|json]
+  toy verify [PATH] [--stdlib] [--format=text|json]
+                                 (inputs that make a function trap, found by an SMT
+                                  solver and replayed; needs z3 or TOY_SMT_SOLVER)
   toy query type|def|refs FILE:LINE:COL... [--in PATH] [--format=text|json]
   toy query callers|callees NAME... [--in PATH] [--format=text|json]
   toy hook                       (a Claude Code PostToolUse hook: checks the edited .t file)
@@ -161,6 +164,8 @@ struct Args {
     heap_quarantine: Option<u64>,
     /// `toy fix --dry-run`: report the edits without writing them.
     dry_run: bool,
+    /// `toy verify --stdlib`: analyse the stdlib's functions too.
+    stdlib: bool,
     /// `--format=short`: one diagnostic per line (`toy check` only).
     short: bool,
 }
@@ -276,6 +281,9 @@ fn main() {
     if args.short && command != "check" {
         fail("--format=short prints one diagnostic per line; only `toy check` takes it");
     }
+    if args.stdlib && command != "verify" {
+        fail("--stdlib widens what `toy verify` analyses; only `toy verify` takes it");
+    }
     if args.dry_run && command != "fix" {
         fail("--dry-run reports the edits `toy fix` would make; only `toy fix` takes it");
     }
@@ -287,6 +295,7 @@ fn main() {
         "run" => cmd_run(&args),
         "check" => cmd_check(&args),
         "fix" => cmd_fix(&args),
+        "verify" => cmd_verify(&args),
         "test" => cmd_test(&args),
         "clean" => cmd_clean(&args),
         "new" => cmd_new(&args),
@@ -368,6 +377,7 @@ fn parse_args(argv: &[String], takes_subject: bool) -> Result<Args, String> {
         heap_check: None,
         heap_quarantine: None,
         dry_run: false,
+        stdlib: false,
         short: false,
     };
     let mut i = 0usize;
@@ -395,6 +405,7 @@ fn parse_args(argv: &[String], takes_subject: bool) -> Result<Args, String> {
             "--profile=compile" => a.compile_profile = true,
             "--check" => a.check_contracts = true,
             "--dry-run" => a.dry_run = true,
+            "--stdlib" => a.stdlib = true,
             _ if arg.starts_with("--heap-check=") => {
                 a.heap_check = Some(HeapMode::parse(&arg["--heap-check=".len()..])?);
             }
@@ -929,6 +940,56 @@ fn render_answer(kind: &str, a: &serde_json::Value) -> String {
 
 /// `toy fix`: apply the machine-applicable suggestions, check again,
 /// repeat. Fails (exit 1) while diagnostics remain, like `check`.
+/// `toy verify` (SMT §10.3): inputs that make a function of the package
+/// trap, found by an SMT solver and confirmed by running them. Exits 1
+/// when a trap was found, so a script can gate on it.
+fn cmd_verify(args: &Args) -> Result<(), String> {
+    let Some(solver) = interpreter::verify::solver::locate() else {
+        return Err(
+            "toy verify needs an SMT solver: put `z3` on PATH or set TOY_SMT_SOLVER=/path/to/z3"
+                .to_string(),
+        );
+    };
+    let pkg = locate(args)?;
+    let source = read_entry(&pkg)?;
+    let name = pkg.entry.to_string_lossy().into_owned();
+    let mut session = compiler_core::CompilerSession::new();
+    let mut program = session
+        .parse_program_all_errors(&source, &name)
+        .map_err(|errors| format!("{} parse error(s); `toy check` shows them", errors.len()))?;
+    if let Err(errors) = interpreter::check_typing_diagnostics(
+        &mut program,
+        session.string_interner_mut(),
+        Some(&source),
+        Some(&name),
+        &pkg.module_roots,
+    ) {
+        return Err(format!("{} type-check error(s); `toy check` shows them", errors.len()));
+    }
+    let root = pkg.root.canonicalize().unwrap_or_else(|_| pkg.root.clone());
+    let in_package = |file: &str| {
+        Path::new(file).canonicalize().map(|p| p.starts_with(&root)).unwrap_or(false)
+    };
+    let stdlib = args.stdlib;
+    let report = interpreter::verify::verify_program(
+        &program,
+        session.string_interner_mut(),
+        &solver,
+        &|_, file| stdlib || in_package(file),
+    )?;
+    if args.json {
+        let mut doc = report.to_json(&program);
+        interpreter::relativize_paths(&mut doc, &root);
+        print_json(&doc);
+    } else {
+        print!("{}", report.to_text(&program));
+    }
+    if !report.findings.is_empty() {
+        process::exit(1);
+    }
+    Ok(())
+}
+
 fn cmd_fix(args: &Args) -> Result<(), String> {
     let pkg = locate(args)?;
     let mut outcome = fix::run(&pkg, args.dry_run)?;

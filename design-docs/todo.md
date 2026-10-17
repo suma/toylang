@@ -11,6 +11,11 @@
 > [`FEATURE_NOTES.md`](FEATURE_NOTES.md) を参照。
 > ここを段落で埋めると、常時読まれるファイルが changelog になる。
 
+### 2026-10-17
+
+- **SMT-TRAP-REPORT — `toy verify` が、関数を trap させる入力 (符号なし減算・0 除算・`MIN / -1`・配列添字) を z3 で探し、tree-walker で再実行して確かめたものだけを E0051 (警告) で報告する。[`SMT.md`](SMT.md) §11**
+- **MIN-INDEX-NEGATE — tree-walker が `arr[i64::MIN]` の符号反転で overflow し、debug ビルドが Rust の panic で落ちていた (`toy verify` が発見)**
+
 ### 2026-10-13
 
 - **CONTRACTS-OFF-FRAMES — `INTERPRETER_CONTRACTS=off` でも backtrace が呼び出し行を持つ (IR VM の lowering が `--release` 扱いでフレームの行まで落としていた。`lower_program_with_frames` で契約とフレームを分けた)**
@@ -763,6 +768,13 @@
 * **ビルドコマンド `toy`** — [`BUILD_TOOL.md`](BUILD_TOOL.md)。
   B0〜B4 は landing 済み (完了済み節)。残る B5 (マニフェストと依存) は
   依存が来るまで作らない。
+* **SMT ソルバによる契約の静的証明 (SMT)** — `toy verify` の trap 報告
+  (§10.3) は landing (完了済み節)。残りは契約: 外部プロセスの z3 に
+  SMT-LIB2 で問い合わせ、契約を proved / refuted (反例は
+  再実行で確認) / unknown に分ける。S0 (報告のみ) → S1 (`--check` の種) →
+  S2 (全呼び出し点で証明した `requires` で release でも guard 消去) →
+  S3 (E0023 の含意判定・stdlib の `ensures`) → S4 (lowering 規則の検証)。
+  [`SMT.md`](SMT.md)
 * モジュール拡張 — バージョニング、リモートパッケージ
 * 言語内からの AST 取得・操作
 

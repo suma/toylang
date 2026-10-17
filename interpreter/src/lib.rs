@@ -12,6 +12,7 @@ pub mod module_integration;
 pub mod query;
 pub mod output;
 pub mod property;
+pub mod verify;
 pub mod runtime_state;
 pub mod ir_vm;
 

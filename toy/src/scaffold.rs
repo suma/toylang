@@ -37,8 +37,8 @@ fn main() -> u64 {
 "#;
 
 const MODULE: &str = r#"# A module. The file name is the module name, so everything here is
-# reached as `greet::...` -- from main.t, from tests/, and from the
-# `test` block below.
+# reached as `greet::...` -- from main.t and from tests/. Only `pub`
+# functions are visible outside this file.
 
 pub fn greeting(name: str) -> String {
     var out: String = String::from_str("hello, ")
@@ -54,19 +54,20 @@ pub fn double(n: u64) -> u64
 {
     n * 2u64
 }
-
-# A test can live next to the code it tests; `toy test` finds it.
-test "double adds a number to itself" {
-    assert_eq(greet::double(4u64), 8u64)
-}
 "#;
 
 const TEST: &str = r#"# Each tests/*.t is a program of `test` blocks -- no `main` needed.
-# It sees the package's modules just as main.t does.
+# It sees the package's modules just as main.t does, so it tests them
+# through their `pub` functions. (A test that must reach a private
+# function can sit inside that module; `toy test` finds it there too.)
 
 test "the greeting names who it greets" {
     val g: String = greet::greeting("toylang")
     assert(g.len() == 14u64, "unexpected greeting length")
+}
+
+test "double adds a number to itself" {
+    assert_eq(greet::double(4u64), 8u64)
 }
 "#;
 

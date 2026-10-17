@@ -492,6 +492,26 @@ fn negative_runtime_index_match() {
     assert_consistent(src, "negative_runtime_index");
 }
 
+/// `i64::MIN` as an index: the tree-walker negated it to count from the
+/// end, which overflows, so a debug build of the interpreter died with
+/// a Rust panic instead of the toylang trap. Found by `toy verify`
+/// (SMT §11), whose replay runs on the tree-walker.
+#[test]
+fn the_most_negative_index_traps_instead_of_crashing() {
+    let src = r#"
+        fn main() -> i64 {
+            val arr = [10i64, 20i64, 30i64]
+            var i: i64 = -9223372036854775807i64 - 1i64
+            arr[i]
+        }
+    "#;
+    let tree = tree_walker_error(src);
+    assert!(tree.contains("array index out of bounds"), "tree-walker: {tree}");
+    let compiled = try_compiler_exit_code(src, "min_index", true)
+        .expect("the program should still compile — the guard is a runtime trap");
+    assert_ne!(compiled, 0, "compiled binary should trap on `arr[i64::MIN]`");
+}
+
 // --- NUM-W: bitwise operators at every width -----------------------
 //
 // The tree-walker's `Value`-flavoured fast path for `& | ^ << >>` had

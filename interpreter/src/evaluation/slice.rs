@@ -59,8 +59,9 @@ impl EvaluationContext<'_> {
                     }
                     Ok(idx)
                 } else {
-                    // Negative index: convert to positive
-                    let abs_idx = (-*idx) as usize;
+                    // Negative index: convert to positive. `unsigned_abs`
+                    // because `-i64::MIN` overflows (found by `toy verify`).
+                    let abs_idx = idx.unsigned_abs() as usize;
                     if abs_idx > array_len {
                         return Err(self.index_out_of_bounds(*idx as isize, array_len, site));
                     }

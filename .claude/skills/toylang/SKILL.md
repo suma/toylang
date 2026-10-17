@@ -34,7 +34,8 @@ PostToolUse フック)。差し戻されたら、その行を直してから先�
      `LSP` ツール (hover / goToDefinition / findReferences / documentSymbol /
      incomingCalls ...) が `.t` に効く。答えは `toy query` と同じ
 4. **実行とテスト** — `toy run <パッケージ>`、`toy test <パッケージ>`
-   (`test "名前" { assert_eq(a, b) }` ブロックを走らせる)
+   (`test "名前" { assert_eq(a, b) }` ブロックを走らせる。置き場所は下の
+   「テストの置き場所」)
 
 **`toy` はパッケージ単位で動く**: `main.t` か `src/` を持つディレクトリ
 (その中の `.t` ファイルを渡してもよい)。単独の `.t` だけを置いた場所では
@@ -69,20 +70,35 @@ stdlib が見つからないと言われたら `TOYLANG_CORE_MODULES` にリポ�
 - 出力は `println(x)` / `print(x)`、stderr は `eprintln(x)`
 - コメントは `#` と `/* */`
 
+## テストの置き場所
+
+テストは**テスト専用ファイル `tests/<対象>.t`** に書く。実装のファイルには
+混ぜない。`tests/*.t` は `test` ブロックだけを並べたファイルで、`main` は
+要らない。パッケージのモジュールは `main.t` と同じく `<モジュール>::` で
+見える。
+
+- `tests/` から呼べるのは **`pub` の関数だけ**。private を呼ぶと E0009 になる。
+  テストは公開 API を通して書く
+- private 関数をどうしても直接試したいときだけ、そのモジュールの中に
+  `test` を置く (`toy test` は `src/**/*.t` と `main.t` の `test` も拾う)
+- `toy test <パッケージ> [FILTER]` で全部走る。名前で絞れる
+
 ## 例 (検査・実行・テストが通ることを確かめたもの)
 
-```rust
-struct Point { x: i64, y: i64 }
+パッケージ `ex/` の 3 ファイル。
 
-fn classify(n: i64) -> str {
+`ex/src/text.t`:
+
+```rust
+pub fn classify(n: i64) -> str {
     if n > 10i64 { "big" } elif n > 0i64 { "small" } else { "none" }
 }
 
-fn parse_or_zero(s: str) -> u64 {
+pub fn parse_or_zero(s: str) -> u64 {
     parse::to_u64(s) ?? 0u64
 }
 
-fn total(v: &Vec<String>) -> u64 {
+pub fn total(v: &Vec<String>) -> u64 {
     var n = 0u64
     for i in 0u64..v.size() {
         val s: &String = v.borrow(i)
@@ -90,20 +106,35 @@ fn total(v: &Vec<String>) -> u64 {
     }
     n
 }
+```
+
+`ex/main.t`:
+
+```rust
+struct Point { x: i64, y: i64 }
 
 fn main() -> u64 {
     val p = Point { x: 1i64, y: 2i64 }
     val half: f64 = 1.5f64
     var names: Vec<String> = Vec::new()
     names.push(String::from_str("ab"))
-    val kind = classify(p.y)
-    val n = parse_or_zero("42")
-    val len = total(&names)
+    val kind = text::classify(p.y)
+    val n = text::parse_or_zero("42")
+    val len = text::total(&names)
     println("{kind} {half} {n} {len}")
     0u64
 }
+```
 
+`ex/tests/text.t`:
+
+```rust
 test "classify" {
-    assert_eq(classify(20i64), "big")
+    assert_eq(text::classify(20i64), "big")
+    assert_eq(text::classify(0i64), "none")
+}
+
+test "parse_or_zero falls back to 0" {
+    assert_eq(text::parse_or_zero("x"), 0u64)
 }
 ```

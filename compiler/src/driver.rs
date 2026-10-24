@@ -123,9 +123,16 @@ pub fn link_executable(
         let cached = dir.join(format!("{hash:016x}.bin"));
         if cached.is_file() {
             // Copy preserves file mode on Unix (executable bit
-            // included) so the resulting binary is runnable.
-            std::fs::copy(&cached, output)
-                .map_err(|e| format!("link cache copy {} -> {}: {}", cached.display(), output.display(), e))?;
+            // included) so the resulting binary is runnable. Staged
+            // beside the output and moved into place, never written over
+            // an executable that may be running.
+            let stage = stage_dir(output)?;
+            let staged = staged_path(&stage, output, "");
+            let copied = std::fs::copy(&cached, &staged)
+                .map_err(|e| format!("link cache copy {} -> {}: {}", cached.display(), staged.display(), e))
+                .and_then(|_| move_into_place(&staged, output));
+            let _ = std::fs::remove_dir_all(&stage);
+            copied?;
             frontend::compile_profile::count("link.cache_hit", 1);
             record_exe_size(output);
             return Ok(());
@@ -199,7 +206,8 @@ fn link_executable_uncached(
     // in the same directory keeps the artefact local and easy to clean
     // up; we don't bother with /tmp since the compiler may run in a
     // sandbox with limited /tmp visibility.
-    let tmp_obj = sibling_temp_path(output, ".o");
+    let stage = stage_dir(output)?;
+    let tmp_obj = staged_path(&stage, output, ".o");
     std::fs::write(&tmp_obj, object_bytes)
         .map_err(|e| format!("write {}: {}", tmp_obj.display(), e))?;
 
@@ -209,7 +217,7 @@ fn link_executable_uncached(
     // write itself is now well under the (already-eliminated) runtime
     // build cost, so leaving it per-compile keeps the cleanup logic
     // local and avoids races between concurrent test workers.
-    let tmp_rt_archive = sibling_temp_path(output, ".rt.a");
+    let tmp_rt_archive = staged_path(&stage, output, ".rt.a");
     std::fs::write(&tmp_rt_archive, RUNTIME_ARCHIVE)
         .map_err(|e| format!("write {}: {}", tmp_rt_archive.display(), e))?;
 
@@ -264,7 +272,10 @@ fn link_executable_uncached(
             cmd.arg(format!("-L{}", path.display()));
         }
     }
-    cmd.arg("-o").arg(output);
+    // The linker writes beside the output; the result is moved into
+    // place once it is whole (`move_into_place`).
+    let staged = staged_path(&stage, output, "");
+    cmd.arg("-o").arg(&staged);
 
     if verbose {
         eprintln!(
@@ -296,20 +307,23 @@ fn link_executable_uncached(
         .spawn()
         .map_err(|e| format!("failed to spawn `{cc}`: {e}"))?;
     let stderr_handle = child.stderr.take();
-    let output = child
+    let linked = child
         .wait_with_output()
         .map_err(|e| format!("waiting for `{cc}`: {e}"))?;
     drop(stderr_handle);
-    forward_filtered_stderr(&output.stderr);
-    let status = output.status;
+    forward_filtered_stderr(&linked.stderr);
+    let status = linked.status;
     // Best-effort cleanup; if linking failed we still want to surface
     // that, not the rm error.
     let _ = std::fs::remove_file(&tmp_obj);
     let _ = std::fs::remove_file(&tmp_rt_archive);
     if !status.success() {
+        let _ = std::fs::remove_dir_all(&stage);
         return Err(format!("`{cc}` exited with status {}", status));
     }
-    Ok(())
+    let placed = move_into_place(&staged, output);
+    let _ = std::fs::remove_dir_all(&stage);
+    placed
 }
 
 /// Forward `cc`'s stderr to ours, dropping the macOS-specific
@@ -327,12 +341,39 @@ fn forward_filtered_stderr(bytes: &[u8]) {
     }
 }
 
-fn sibling_temp_path(output: &Path, extension_with_dot: &str) -> PathBuf {
+/// A directory beside `output`, unique to this process and this call,
+/// for the files a link makes: two `toy test`s building the same driver
+/// at once (or two jobs of one) must not share a staging file, or one
+/// links the other's half-written object. The files inside keep the
+/// output's own name, which the linker writes into the executable: a
+/// program linked anywhere comes out byte for byte the same
+/// (`reproducible_build`).
+fn stage_dir(output: &Path) -> Result<PathBuf, String> {
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut p = output.to_path_buf();
+    p.set_file_name(format!(".toy_compile_{}.{}", std::process::id(), seq));
+    std::fs::create_dir_all(&p).map_err(|e| format!("create {}: {}", p.display(), e))?;
+    Ok(p)
+}
+
+/// `name` with another extension, inside the stage directory.
+fn staged_path(stage: &Path, output: &Path, extension_with_dot: &str) -> PathBuf {
     let stem = output
         .file_name()
         .map(|f| f.to_string_lossy().to_string())
         .unwrap_or_else(|| "a.out".to_string());
-    p.set_file_name(format!(".toy_compile_{}{}", stem, extension_with_dot));
-    p
+    stage.join(format!("{stem}{extension_with_dot}"))
+}
+
+/// Put `staged` in place of `output` by `rename`: atomic, and a process
+/// still running the old `output` keeps its inode. Writing or copying
+/// over an executable in place kills whatever is executing it (macOS:
+/// SIGKILL on a changed code page), which is how two `toy test`s on one
+/// package made each other's drivers die before their first test.
+fn move_into_place(staged: &Path, output: &Path) -> Result<(), String> {
+    std::fs::rename(staged, output).map_err(|e| {
+        let _ = std::fs::remove_file(staged);
+        format!("rename {} -> {}: {}", staged.display(), output.display(), e)
+    })
 }

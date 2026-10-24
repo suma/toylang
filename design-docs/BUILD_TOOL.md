@@ -226,6 +226,15 @@ toy new <DIR> / toy init [DIR]    # 規約どおりの雛形 (2026-09-25)
 
 - `TOY_LINK_CACHE_DIR` を**既定で `build/.link/`** に向ける
   (90 ms → 30 ms が既定になる)
+- **実行ファイルは隣に作って `rename` で置く** (2026-10-25)。キャッシュの命中の `copy` と `cc -o` は
+  出力の実行ファイルに**その場で**書いていて、同じパッケージで `toy test` を 2 つ走らせると (LSP の
+  `toy verify` と手の `toy test` でも同じ)、片方が exec 中のドライバをもう片方が書き換え、macOS が
+  その プロセスを殺す (`the test driver ended before its first test (killed by signal 9)`、同時 2 本で
+  156 件中 40 件)。中間の `.o` / `.rt.a` も出力ごとに 1 つの名前だったので、同時に 2 つが同じ
+  ドライバを作ると半分書けた object をもう片方が link していた。どれも pid と連番つきの**一時
+  ディレクトリ**の中に出力と同じ名前で作ってから `rename` で置く (名前を変えると linker が実行ファイルに
+  書く名前が変わり、どこで link しても同じバイト列になる保証 (`reproducible_build`) が崩れる)。exec 中の
+  古い inode は残るので殺されない
 - `.toycache` は既に既定で効いている。道具は消さない・場所を変えない
 - **常駐サーバは作らない。** [`PARALLEL_FRONTEND.md`](PARALLEL_FRONTEND.md)
   §5 が測っていて、プロセスあたり 7.2 ms のうち大半は

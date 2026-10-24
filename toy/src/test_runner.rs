@@ -880,11 +880,16 @@ fn run_aot_driver(
     // the reason.
     let died_at_startup = started.is_empty() && !ok;
     let startup_failure = || {
-        let code = out
-            .status
-            .code()
-            .map(|c| format!("exit code {c}"))
-            .unwrap_or_else(|| "killed by a signal".to_string());
+        let code = match out.status.code() {
+            Some(c) => format!("exit code {c}"),
+            None => {
+                use std::os::unix::process::ExitStatusExt;
+                match out.status.signal() {
+                    Some(sig) => format!("killed by signal {sig}"),
+                    None => "killed by a signal".to_string(),
+                }
+            }
+        };
         if failure_text.trim().is_empty() {
             format!("the test driver ended before its first test ({code}), saying nothing")
         } else {

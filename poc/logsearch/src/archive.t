@@ -1748,21 +1748,28 @@ impl StreamRows {
 
 pub fn streams_of(sec: Span<u8>, sec_len: u64) -> StreamRows {
     var out = StreamRows::new()
-    if sec_len > 0u64 {
+    # A short or malformed section stops the decode with the rows read
+    # so far; every read below is checked against what is left.
+    if sec_len >= 4u64 && sec_len <= sec.len() {
         var rd = ByteReader::new(sec_len)
         rd.seek(0u64)
         val n = rd.take_u32(sec)
         var i: u64 = 0u64
         while i < n && rd.remaining() > 0u64 {
             val tlen = rd.take_varint(sec)
+            if tlen > rd.remaining() { break }
             val text = query_text_of(sec, rd.position(), tlen)
             rd.seek(rd.position() + tlen)
+            if rd.remaining() == 0u64 { break }
             val count = rd.take_varint(sec)
+            if rd.remaining() == 0u64 { break }
             val spanned = rd.take_varint(sec)
             var lo: i64 = limits::i64_max()
             var hi: i64 = limits::i64_min()
             if spanned == 1u64 {
+                if rd.remaining() == 0u64 { break }
                 val first = rd.take_varint(sec) as i64
+                if rd.remaining() == 0u64 { break }
                 val width = rd.take_varint(sec) as i64
                 lo = first
                 hi = first + width

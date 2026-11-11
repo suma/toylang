@@ -157,3 +157,70 @@ test "streams fold across segments" {
         i = i + 1u64
     }
 }
+
+# ---------------------------------------------------------------------
+
+# 壊れた・途中で切れた表は、読めたところまでの行を返して止まる
+# (以前は `query_text_of` の `requires` や `Span::get` で落ちた)。
+# 入力は `toy verify` が出した反例。
+fn sm_bytes(bs: &Vec<u8>) -> ByteWriter {
+    var w = ByteWriter::with_capacity(bs.size() + 1u64)
+    var i = 0u64
+    while i < bs.size() {
+        w.put_u8(bs.get(i))
+        i = i + 1u64
+    }
+    w
+}
+
+fn sm_rows(bs: &Vec<u8>, sec_len: u64) -> u64 {
+    val w = sm_bytes(bs)
+    val sp = w.span()
+    match sp {
+        Option::Some(s) => {
+            val rows = archive::streams_of(s, sec_len)
+            rows.size()
+        }
+        Option::None => 0u64,
+    }
+}
+
+test "a truncated stream table stops at what it can read" {
+    # 長さ 1 の文字列を名乗るが、本体が無い。
+    var a: Vec<u8> = Vec::new()
+    a.push(1u8)
+    a.push(0u8)
+    a.push(0u8)
+    a.push(0u8)
+    a.push(1u8)
+    assert_eq(sm_rows(&a, 5u64), 0u64)
+
+    # 文字列の後、件数の varint が続きを名乗ったまま切れる。
+    var b: Vec<u8> = Vec::new()
+    b.push(1u8)
+    b.push(0u8)
+    b.push(0u8)
+    b.push(0u8)
+    b.push(1u8)
+    b.push(65u8)
+    b.push(128u8)
+    assert_eq(sm_rows(&b, 7u64), 0u64)
+
+    # 行数の 4 バイトにも満たない。
+    assert_eq(sm_rows(&b, 2u64), 0u64)
+
+    # 区間の長さが手元のバイトより長い。
+    assert_eq(sm_rows(&b, 64u64), 0u64)
+
+    # 完全な 1 行 (文字列 "A"、件数 3、時刻なし) は読める。
+    var c: Vec<u8> = Vec::new()
+    c.push(1u8)
+    c.push(0u8)
+    c.push(0u8)
+    c.push(0u8)
+    c.push(1u8)
+    c.push(65u8)
+    c.push(3u8)
+    c.push(0u8)
+    assert_eq(sm_rows(&c, 8u64), 1u64)
+}

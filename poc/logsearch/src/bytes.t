@@ -313,7 +313,8 @@ impl ByteReader {
         var v: u64 = 0u64
         var shift: u64 = 0u64
         var more = true
-        while more {
+        # A varint cut off by the end of the input stops there.
+        while more && self.pos < self.end {
             val b: u8 = src.get(self.pos)
             self.pos = self.pos + 1u64
             v = v | (((b & 0x7Fu8) as u64) << shift)

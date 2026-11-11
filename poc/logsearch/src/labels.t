@@ -175,6 +175,17 @@ fn take_short(rd: &mut ByteReader, b: Span<u8>) -> String {
     out
 }
 
+# Whether one more row (two short strings and a count) is left.
+fn row_fits(rd: &ByteReader, b: Span<u8>) -> bool {
+    var at = rd.position()
+    val end = at + rd.remaining()
+    if at >= end { return false }
+    at = at + 1u64 + (b.get(at) as u64)
+    if at >= end { return false }
+    at = at + 1u64 + (b.get(at) as u64)
+    at + 8u64 <= end
+}
+
 # The generation the file names, or 0 when it is not one this reader
 # understands. A bad CRC is the same answer as a bad magic: the
 # dictionary is rebuildable, so there is nothing to salvage.
@@ -194,6 +205,14 @@ pub fn decode_dict(b: Span<u8>, len: u64, d: &mut LabelDict, crc: &Crc32) -> u64
 
     var i: u64 = 0u64
     while i < rows {
+        # `rows` sits in the header, outside the CRC: a damaged count
+        # must read as empty, not run past the body.
+        if !row_fits(&rd, b) {
+            d.keys.clear()
+            d.values.clear()
+            d.counts.clear()
+            return 0u64
+        }
         val k = take_short(&mut rd, b)
         val v = take_short(&mut rd, b)
         val c = rd.take_u64(b)

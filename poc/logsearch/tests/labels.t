@@ -212,3 +212,45 @@ test "a damaged dictionary reads as empty, not as half a dictionary" {
     }
     assert_eq(back.size(), 0u64)
 }
+
+# 行数はヘッダにあり、CRC の外にある。そこが壊れて本文より多い行を
+# 名乗っても、末尾を越えて読まずに空として読む (以前は `take_u8` の
+# `requires` で止まった、2026-11-11)。
+test "a dictionary whose row count is damaged reads as empty" {
+    var body = String::new()
+    lb_line("2026-09-03T12:00:01Z app=api level=error one", &mut body)
+    val seg = lb_build("build/labels-damaged-rows", &body)
+    val crc = Crc32::new()
+
+    var d = LabelDict::new()
+    labels::merge_segment(&mut d, &seg, true, &crc)
+    var w = ByteWriter::with_capacity(1024u64)
+    labels::encode_dict(&d, 3u64, &mut w, &crc)
+
+    # `rows` は magic (4) と generation (4) の後の 8 バイト。
+    var bumped = ByteWriter::with_capacity(w.len() + 8u64)
+    val sp = w.span()
+    match sp {
+        Option::Some(b) => {
+            var i: u64 = 0u64
+            while i < w.len() {
+                var byte = b.get(i)
+                if i == 8u64 { byte = byte + 7u8 }
+                bumped.put_u8(byte)
+                i = i + 1u64
+            }
+        }
+        Option::None => { panic("the encoder produced nothing") }
+    }
+
+    var back = LabelDict::new()
+    val bad = bumped.span()
+    match bad {
+        Option::Some(b) => {
+            val gen = labels::decode_dict(b, bumped.len(), &mut back, &crc)
+            assert_eq(gen, 0u64)
+        }
+        Option::None => { panic("the copy produced nothing") }
+    }
+    assert_eq(back.size(), 0u64)
+}

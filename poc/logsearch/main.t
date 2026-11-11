@@ -748,7 +748,12 @@ fn cmd_top_linked(dir: str, q: &Query, field: str, limit: u64) -> u64 {
                                             val vat = at + plen
                                             val vlen = nlen - plen
                                             val key = extract::hash_span(traw, vat, vlen)
-                                            val mask = slot_bits - 1u64
+                                            # At most half full, or a new value's probe
+                                            # finds no empty slot (query::fold's table).
+                                            if (hashes.size() + 1u64) * 2u64 > slots.size() {
+                                                query::grow_slots(&mut slots, &hashes)
+                                            }
+                                            val mask = slots.size() - 1u64
                                             var slot = key & mask
                                             var placed = false
                                             while !placed {

@@ -1076,7 +1076,8 @@ pub fn tally(segs: &Vec<String>, prefix: str, keys_only: bool,
 }
 
 # Double the slot table and put every name seen so far back in.
-fn grow_slots(slots: &mut Vec<u64>, hashes: &Vec<u64>) {
+# `main.t`'s co-occurrence count keeps the same kind of table.
+pub fn grow_slots(slots: &mut Vec<u64>, hashes: &Vec<u64>) {
     val n = slots.size() * 2u64
     slots.clear()
     var i: u64 = 0u64

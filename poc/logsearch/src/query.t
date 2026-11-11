@@ -1075,6 +1075,25 @@ pub fn tally(segs: &Vec<String>, prefix: str, keys_only: bool,
     out
 }
 
+# Double the slot table and put every name seen so far back in.
+fn grow_slots(slots: &mut Vec<u64>, hashes: &Vec<u64>) {
+    val n = slots.size() * 2u64
+    slots.clear()
+    var i: u64 = 0u64
+    while i < n {
+        slots.push(0u64)
+        i = i + 1u64
+    }
+    val mask = n - 1u64
+    var p: u64 = 0u64
+    while p < hashes.size() {
+        var slot = hashes.get(p) & mask
+        while slots.get(slot) != 0u64 { slot = (slot + 1u64) & mask }
+        slots.set(slot, p + 1u64)
+        p = p + 1u64
+    }
+}
+
 # `slots` is an open-addressing table over `hashes`: a cell is 0 or one
 # more than a position in `hashes`, and `out.counts` runs parallel to
 # `hashes`. The contract says so, which is what the probe loop's reads
@@ -1086,7 +1105,7 @@ fn fold(hits: &TermHits, traw: Span<u8>, slots: &mut Vec<u64>,
     ensures hashes.size() == out.counts.size()
     ensures forall j in 0u64..slots.size() { slots.get(j) <= hashes.size() }
 {
-    val mask = slots.size() - 1u64
+    var mask = slots.size() - 1u64
     var h: u64 = 0u64
     while h < hits.names.size() {
         val packed: u64 = hits.names.get(h)
@@ -1094,6 +1113,12 @@ fn fold(hits: &TermHits, traw: Span<u8>, slots: &mut Vec<u64>,
         val vlen = record::span_len(packed)
         val c: u64 = hits.counts.get(h)
         val key = extract::hash_span(traw, at, vlen)
+        # Keep the table at most half full: a full one has no empty
+        # slot to stop the probe below, which then never ends.
+        if (hashes.size() + 1u64) * 2u64 > slots.size() {
+            grow_slots(slots, hashes)
+            mask = slots.size() - 1u64
+        }
         var slot = key & mask
         var placed = false
         while !placed {

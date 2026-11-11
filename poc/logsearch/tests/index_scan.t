@@ -325,3 +325,40 @@ test "a query on proto is answered by the index, not pruned away" {
         Result::Err(e) => { panic("cannot open {seg}: {e}") }
     }
 }
+
+# 値の種類が集計表の初期の枠 (65536) を超えても集計が終わること。
+# 表は開番地法で、以前は大きくならなかった — 満杯になると次の新しい
+# 値の探索が空き枠に出会えず、`query::tally` (`/v1/fields`、ラベル辞書の
+# 作り直し) が戻らなかった (2026-11-11)。
+test "a tally of more values than the table first holds finishes" {
+    val stem = "build/index-scan-many"
+    val log = joined(stem, ".log")
+    var body = String::new()
+    val n = 70000u64
+    var i = 0u64
+    while i < n {
+        body.push_str("2026-09-04T00:00:00Z k=v{i} x")
+        body.push(10u8)
+        i = i + 1u64
+    }
+    val wrote = io::write_file(log.to_str(), body.to_str())
+    if val Result::Err(e) = wrote { panic("fixture: cannot write {log}: {e}") }
+    var reader = LogReader::with_capacity(4194304u64)
+    var rec = ParsedLine::new()
+    var w = ArchiveWriter::new()
+    val crc = Crc32::new()
+    if val Result::Err(e) = reader.load(log.to_str()) { panic("fixture: cannot read back {log}: {e}") }
+    while val Option::Some(l) = reader.next_line() {
+        if l.len > 0u64 {
+            if val Option::Some(sp) = reader.span() {
+                record::parse_line(sp, l, &mut rec)
+                w.add(sp, l, &rec)
+            }
+        }
+    }
+    if val Result::Err(e) = w.finish(stem, 1u64, &crc) { panic("fixture: cannot write segment: {e}") }
+    var segs: Vec<String> = Vec::new()
+    segs.push(joined(stem, ".seg"))
+    val tal = query::tally(&segs, "k:", false, &crc)
+    assert_eq(tal.size(), n)
+}

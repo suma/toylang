@@ -107,3 +107,13 @@ test "a line with nothing after the timestamp is still a line" {
     val spaces = parsed("2020-01-01T00:00:00Z   ")
     assert(spaces.has_ts, "trailing spaces do not break the frame")
 }
+
+# 日付だけで終わる行。日付と時刻の区切り (`T` / 空白) を行末の先から
+# 読んでいて、バッファがそこで終わると `Span::get` で落ちた —
+# `/v1/ingest` に `2026-09-04` とだけ送れば届く (2026-11-11、
+# `toy verify` の仕分けで見つけた)。
+test "a line that is only a date does not read past its end" {
+    val p = parsed("2026-09-04")
+    assert(!p.has_ts, "a date without a time is not a timestamp")
+    assert_eq(p.body_len(), 10u64)
+}

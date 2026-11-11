@@ -267,7 +267,8 @@ pub fn parse_line(w: Span<u8>, ln: Line, out: &mut ParsedLine) {
         && digits_at(w, start + 5u64, 2u64, end)
         && matches_at(w, start + 7u64, "-")
         && digits_at(w, start + 8u64, 2u64, end)
-    if dated {
+    # A line that is only the date has no separator to read.
+    if dated && start + 10u64 < end {
         val sep: u8 = w.get(start + 10u64)
         val timed = (sep == 'T' || sep == ' ')
             && digits_at(w, start + 11u64, 2u64, end)

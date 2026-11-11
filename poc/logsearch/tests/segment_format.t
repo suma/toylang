@@ -344,3 +344,180 @@ test "a truncated segment is not a segment" {
         Result::Err(e) => { panic("cannot open the short copy: {e}") }
     }
 }
+
+# ---------------------------------------------------------------------
+# 壊れたセグメントを読んでも落ちない (2026-11-11)
+#
+# ブロックの中身は展開後に CRC で照合されるが、ヘッダ・ディレクトリ・
+# フレームの見出し・レコード表 (検索の経路) は照合されずに使われる。
+# 以前はそこに書かれた長さや位置をそのまま信じていて、範囲外の
+# 読み (`Span::get`・`text_of` の `requires`) や、ディレクトリの長さ
+# どおりの巨大な確保で止まった。どこを壊しても、読み手は「読めない」
+# と答えるか、読めたところまでを返すだけであること。
+
+fn dmg_read_all(seg: &String, base: str) {
+    var segs: Vec<String> = Vec::new()
+    segs.push(String::from_str(seg.to_str()))
+    val crc = Crc32::new()
+    var hits: Vec<Hit> = Vec::new()
+    var texts: Vec<String> = Vec::new()
+    var st = SearchStats::new()
+    val q1 = query::parse_query("app=api", 0i64)
+    query::search("build", &segs, &q1, &crc, &mut hits, &mut texts, &mut st)
+    val q2 = query::parse_query("timed", 0i64)
+    query::search("build", &segs, &q2, &crc, &mut hits, &mut texts, &mut st)
+    val q3 = query::parse_query("path~/ status=200", 0i64)
+    query::search("build", &segs, &q3, &crc, &mut hits, &mut texts, &mut st)
+    val t1 = query::tally(&segs, "", false, &crc)
+    val t2 = query::tally(&segs, "", true, &crc)
+    val t3 = query::tally(&segs, "path:", false, &crc)
+    val s1 = query::streams(&segs, &crc)
+    val v = archive::verify(base, &crc)
+}
+
+test "a segment damaged anywhere is read as damaged, not crashed on" {
+    val body = small_fixture()
+    val seg = build_segment("build/segment-dmg-src", &body)
+    var good = ByteWriter::with_capacity(65536u64)
+    val n = slurp_file(&seg, &mut good)
+    val src = span_of(&good)
+    val out = String::from_str("build/segment-dmg.seg")
+    var bad = ByteWriter::with_capacity(n + 8u64)
+
+    # 1 バイトずつ反転する。
+    var at: u64 = 0u64
+    while at < n {
+        bad.clear()
+        var i: u64 = 0u64
+        while i < n {
+            var b: u8 = src.get(i)
+            if i == at { b = b ^ 0xFFu8 }
+            bad.put_u8(b)
+            i = i + 1u64
+        }
+        val wrote = io::write_file_bytes(out.to_str(), span_of(&bad))
+        if val Result::Err(e) = wrote { panic("cannot write the damaged copy: {e}") }
+        dmg_read_all(&out, "build/segment-dmg")
+        at = at + 1u64
+    }
+
+    # 途中で切る。
+    var cut: u64 = 1u64
+    while cut < n {
+        bad.clear()
+        var i: u64 = 0u64
+        while i < cut {
+            bad.put_u8(src.get(i))
+            i = i + 1u64
+        }
+        val wrote = io::write_file_bytes(out.to_str(), span_of(&bad))
+        if val Result::Err(e) = wrote { panic("cannot write the cut copy: {e}") }
+        dmg_read_all(&out, "build/segment-dmg")
+        cut = cut + 7u64
+    }
+}
+
+# CRC は「書いたときのまま」を言うだけで、中身の数が辻褄の合うことは
+# 言わない。作ったファイルなら照合を通る。各デコーダは、自分の区間を
+# 越える個数・長さ・位置を名乗る中身を、空 (か読めたところまで) と
+# して読むこと。
+fn dm_bytes(xs: &Vec<u8>) -> ByteWriter {
+    var w = ByteWriter::with_capacity(xs.size() + 8u64)
+    var i = 0u64
+    while i < xs.size() {
+        w.put_u8(xs.get(i))
+        i = i + 1u64
+    }
+    w
+}
+
+fn dm_u32(xs: &mut Vec<u8>, v: u64) {
+    xs.push((v & 255u64) as u8)
+    xs.push(((v >> 8u64) & 255u64) as u8)
+    xs.push(((v >> 16u64) & 255u64) as u8)
+    xs.push(((v >> 24u64) & 255u64) as u8)
+}
+
+test "a term section that claims more than it holds reads as empty" {
+    # 40 億語を名乗り、1 語ぶんしか無い。件数で確保してはいけない。
+    var a: Vec<u8> = Vec::new()
+    dm_u32(&mut a, 4294967295u64)
+    a.push(1u8)
+    a.push(97u8)
+    val wa = dm_bytes(&a)
+    val sa = span_of(&wa)
+    val k = archive::term_keys(sa, 0u64, wa.len())
+    assert_eq(k.names.size(), 0u64)
+    val p = archive::terms_with_prefix(sa, 0u64, wa.len(), "a")
+    assert_eq(p.names.size(), 0u64)
+    val m = archive::terms_matching(sa, 0u64, wa.len(), "a", sa, 0u64, 0u64, false)
+    assert_eq(m.hits, 0u64)
+    assert(archive::term_spans(sa, wa.len()).size() <= 1u64, "only what is there")
+    assert_eq(archive::term_id_of(sa, wa.len(), sa, 1u64), archive::TERM_NONE)
+
+    # 1 語 `a` の長さが区間を越える。
+    var b: Vec<u8> = Vec::new()
+    dm_u32(&mut b, 1u64)
+    b.push(100u8)
+    b.push(97u8)
+    val wb = dm_bytes(&b)
+    val sb = span_of(&wb)
+    assert_eq(archive::term_spans(sb, wb.len()).size(), 0u64)
+    assert_eq(archive::term_keys(sb, 0u64, wb.len()).names.size(), 0u64)
+    val post = archive::term_postings(sb, wb.len(), sb, 1u64)
+    assert(!post.found, "a name past the end is not a term")
+
+    # 区間そのものが窓より長いと名乗る。
+    assert_eq(archive::term_keys(sb, 0u64, 64u64).names.size(), 0u64)
+}
+
+test "postings that point outside the section are not read" {
+    # 語 `a` (1 件、posting は blob の 1000 バイト先から 5 バイト)。
+    var a: Vec<u8> = Vec::new()
+    dm_u32(&mut a, 1u64)
+    a.push(1u8)
+    a.push(97u8)
+    a.push(1u8)
+    a.push(0xE8u8)
+    a.push(0x07u8)
+    a.push(5u8)
+    a.push(1u8)
+    a.push(3u8)
+    val wa = dm_bytes(&a)
+    val sa = span_of(&wa)
+    val post = archive::term_postings(sa, wa.len(), sa, 1u64)
+    assert(!post.found, "a posting list past the end is not one")
+    var ords: Vec<u32> = Vec::new()
+    archive::decode_postings(sa, 1000u64, 5u64, &mut ords)
+    assert_eq(ords.size(), 0u64)
+    # 途中で切れた varint は数えない。
+    var c: Vec<u8> = Vec::new()
+    c.push(3u8)
+    c.push(0x80u8)
+    val wc = dm_bytes(&c)
+    archive::decode_postings(span_of(&wc), 0u64, wc.len(), &mut ords)
+    assert_eq(ords.size(), 1u64)
+}
+
+test "a link or object table cut short stops where it is cut" {
+    # 3 グループを名乗り、1 つ目の途中で切れる。
+    var a: Vec<u8> = Vec::new()
+    dm_u32(&mut a, 3u64)
+    a.push(0u8)
+    a.push(100u8)
+    a.push(1u8)
+    a.push(1u8)
+    val wa = dm_bytes(&a)
+    var dsts: Vec<u32> = Vec::new()
+    var counts: Vec<u32> = Vec::new()
+    val found = archive::links_of(span_of(&wa), wa.len(), 0u64, &mut dsts, &mut counts)
+    assert_eq(found, 1u64)
+
+    # 時刻つきの語を名乗り、時刻が無い。
+    var b: Vec<u8> = Vec::new()
+    dm_u32(&mut b, 5u64)
+    b.push(1u8)
+    val wb = dm_bytes(&b)
+    val o = archive::object_span(span_of(&wb), wb.len(), 0u64)
+    assert(!o.found, "a span with no time is not one")
+}

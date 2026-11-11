@@ -242,13 +242,58 @@ impl ByteWriter {
 pub struct ByteReader {
     pos: u64,
     end: u64,
+    failed: bool,
 }
 
 impl ByteReader {
-    pub fn new(end: u64) -> Self { ByteReader { pos: 0u64, end } }
+    pub fn new(end: u64) -> Self { ByteReader { pos: 0u64, end, failed: false } }
     pub fn seek(&mut self, at: u64) { self.pos = at }
     pub fn position(&self) -> u64 { self.pos }
     pub fn remaining(&self) -> u64 { if self.pos >= self.end { 0u64 } else { self.end - self.pos } }
+
+    # Reads for bytes that may be damaged: a section of a segment whose
+    # counts and lengths are taken on trust. Past the end they answer 0
+    # and leave the reader failed, so a decoder checks `failed()` once
+    # per row instead of measuring before every field. `end` must not
+    # pass the end of `src`; the decoders check that on entry.
+    pub fn failed(&self) -> bool { self.failed }
+
+    pub fn checked_u32(&mut self, src: Span<u8>) -> u64 {
+        if self.failed || self.remaining() < 4u64 {
+            self.failed = true
+            return 0u64
+        }
+        self.take_u32(src)
+    }
+
+    # A varint that runs into the end fails rather than answering the
+    # bits it had so far.
+    pub fn checked_varint(&mut self, src: Span<u8>) -> u64 {
+        var v: u64 = 0u64
+        var shift: u64 = 0u64
+        var more = true
+        while more {
+            if self.failed || self.pos >= self.end {
+                self.failed = true
+                return 0u64
+            }
+            val b: u8 = src.get(self.pos)
+            self.pos = self.pos + 1u64
+            if shift < 64u64 { v = v | (((b & 0x7Fu8) as u64) << shift) }
+            if (b & 0x80u8) == 0u8 { more = false }
+            shift = shift + 7u64
+        }
+        v
+    }
+
+    # Step over `n` bytes.
+    pub fn checked_skip(&mut self, n: u64) {
+        if self.failed || n > self.remaining() {
+            self.failed = true
+        } else {
+            self.pos = self.pos + n
+        }
+    }
 
     pub fn take_u8(&mut self, src: Span<u8>) -> u8
         requires self.pos + 1u64 <= self.end
@@ -331,7 +376,7 @@ impl ByteReader {
         requires self.pos < self.end
     {
         var left = count
-        while left > 0u64 {
+        while left > 0u64 && self.pos < self.end {
             val b: u8 = src.get(self.pos)
             self.pos = self.pos + 1u64
             if (b & 0x80u8) == 0u8 { left = left - 1u64 }

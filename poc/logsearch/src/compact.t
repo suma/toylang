@@ -125,6 +125,15 @@ pub fn compact_once(mount: str, now: i64, crc: &Crc32) -> CompactReport {
                         read_ok = false
                     }
                 }
+                # The record table carries its own CRC. Compaction
+                # rewrites what it reads and then retires the inputs,
+                # so a damaged table must stop it here rather than be
+                # copied into the output.
+                if read_ok {
+                    if val Option::Some(rb) = recs.span() {
+                        if crc.of(rb, 0u64, recs.len()) != h.recs_crc { read_ok = false }
+                    }
+                }
                 if read_ok {
                     records = records + take_records(&recs, &arena_buf, h.records,
                                                      &mut rec, &mut w)
@@ -233,18 +242,20 @@ fn take_records(recs: &ByteWriter, arena_buf: &ByteWriter, count: u64,
             var line_at: u64 = 0u64
             var r: u64 = 0u64
             while r < count && rd.remaining() > 0u64 {
-                val flags = rd.take_varint(idx)
-                val line_len = rd.take_varint(idx)
-                val ts = rd.take_varint(idx)
-                val host_rel = rd.take_varint(idx)
-                val host_len = rd.take_varint(idx)
-                val tag_rel = rd.take_varint(idx)
-                val tag_len = rd.take_varint(idx)
-                val labels_rel = rd.take_varint(idx)
-                val labels_len = rd.take_varint(idx)
-                val body_rel = rd.take_varint(idx)
-                val body_len = rd.take_varint(idx)
-                if line_len > 0u64 {
+                val flags = rd.checked_varint(idx)
+                val line_len = rd.checked_varint(idx)
+                val ts = rd.checked_varint(idx)
+                val host_rel = rd.checked_varint(idx)
+                val host_len = rd.checked_varint(idx)
+                val tag_rel = rd.checked_varint(idx)
+                val tag_len = rd.checked_varint(idx)
+                val labels_rel = rd.checked_varint(idx)
+                val labels_len = rd.checked_varint(idx)
+                val body_rel = rd.checked_varint(idx)
+                val body_len = rd.checked_varint(idx)
+                if rd.failed() { return added }
+                val inside = line_at <= arena.len() && line_len <= arena.len() - line_at
+                if line_len > 0u64 && inside {
                     val ln = Line { start: line_at, len: line_len }
                     record::parse_line(arena, ln, rec)
                     w.add(arena, ln, rec)

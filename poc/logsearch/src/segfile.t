@@ -32,6 +32,10 @@ pub const DIR_AT: u64 = 64u64
 pub const DIR_SLOTS: u64 = 8u64
 pub const DATA_AT: u64 = 320u64
 pub const SEG_VERSION: u64 = 3u64
+# The largest frame a header may claim. The writer cuts frames at
+# `archive::FRAME_RAW_BYTES` (256 KiB); this is a sanity bound for a
+# damaged header, not a format limit.
+pub const MAX_FRAME_RAW: u64 = 16777216u64
 
 # What a directory entry points at. The number is what the directory
 # stores, so it is part of the segment format (STORAGE_FORMAT.md): add
@@ -127,6 +131,16 @@ impl SegHead {
 pub fn read_range(f: &File, off: u64, len: u64, out: &mut ByteWriter) -> bool {
     out.clear()
     if len == 0u64 { return true }
+    # Offsets and lengths come from the header, which no checksum
+    # covers: a range past the end of the file is damage, and must not
+    # size the buffer first.
+    val sized = f.size()
+    match sized {
+        Result::Ok(total) => {
+            if off > total || len > total - off { return false }
+        }
+        Result::Err(e) => { return false }
+    }
     out.reserve(len)
     if val Option::Some(all) = out.room() {
         val win = all.slice(0u64, len)
@@ -186,7 +200,11 @@ pub fn head_of(f: &File, scratch: &mut ByteWriter) -> SegHead {
                 }
                 i = i + 1u64
             }
-            if version == SEG_VERSION { h.ok = true }
+            # The arena is cut into frames of at most `frame_raw`
+            # bytes, so it cannot be longer than that many frames hold.
+            val sane = h.frame_raw <= MAX_FRAME_RAW
+                && h.arena_bytes <= h.n_frames * h.frame_raw
+            if version == SEG_VERSION && sane { h.ok = true }
         }
     }
     h
@@ -224,6 +242,8 @@ pub fn expand_all(f: &File, h: &SegHead, crc: &Crc32,
             Option::None => { return false }
         }
         if at + 24u64 + clen > end { return false }
+        # Bounded by the header before anything is sized by it.
+        if rawlen > h.frame_raw || out.len() > h.arena_bytes || rawlen > h.arena_bytes - out.len() { return false }
         val before = out.len()
         if !read_range(f, at + 24u64, clen, &mut raw) { return false }
         val bw = raw.span()
@@ -291,6 +311,8 @@ pub fn expand_selected(f: &File, h: &SegHead, crc: &Crc32,
             Option::None => { return false }
         }
         if at + 24u64 + clen > end { return false }
+        # Bounded by the header before anything is sized by it.
+        if rawlen > h.frame_raw || out.len() > h.arena_bytes || rawlen > h.arena_bytes - out.len() { return false }
         var wanted = true
         if i < need.size() {
             val flag: u8 = need.get(i)

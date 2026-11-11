@@ -732,7 +732,10 @@ fn cmd_top_linked(dir: str, q: &Query, field: str, limit: u64) -> u64 {
                                 while i < to_ids.size() {
                                     val tid: u32 = to_ids.get(i)
                                     val cnt: u32 = to_counts.get(i)
-                                    val sp: u64 = spans.get(tid as u64)
+                                    # A link to a term the dictionary does
+                                    # not hold is damage; skip it.
+                                    var sp: u64 = 0u64
+                                    if (tid as u64) < spans.size() { sp = spans.get(tid as u64) }
                                     val at = record::span_start(sp)
                                     val nlen = record::span_len(sp)
                                     if nlen > plen {
@@ -1055,6 +1058,14 @@ fn cmd_fields(dir: str, field: str, limit: u64) -> u64 {
                     }
                 }
                 if good {
+                    if val Option::Some(rb) = recs.span() {
+                        if crc.of(rb, 0u64, recs.len()) != h.recs_crc {
+                            println("  {seg_str}: record table damaged")
+                            good = false
+                        }
+                    }
+                }
+                if good {
                     val idx_w = recs.span()
                     val aw = arena_buf.span()
                     if val Option::Some(idx) = idx_w {
@@ -1064,17 +1075,19 @@ fn cmd_fields(dir: str, field: str, limit: u64) -> u64 {
                             var line_at: u64 = 0u64
                             var r: u64 = 0u64
                             while r < count && rd.remaining() > 0u64 {
-                                val flags = rd.take_varint(idx)
-                                val line_len = rd.take_varint(idx)
-                                val ts = rd.take_varint(idx)
-                                val host_rel = rd.take_varint(idx)
-                                val host_len = rd.take_varint(idx)
-                                val tag_rel = rd.take_varint(idx)
-                                val tag_len = rd.take_varint(idx)
-                                val labels_rel = rd.take_varint(idx)
-                                val labels_len = rd.take_varint(idx)
-                                val body_rel = rd.take_varint(idx)
-                                val body_len = rd.take_varint(idx)
+                                val flags = rd.checked_varint(idx)
+                                val line_len = rd.checked_varint(idx)
+                                val ts = rd.checked_varint(idx)
+                                val host_rel = rd.checked_varint(idx)
+                                val host_len = rd.checked_varint(idx)
+                                val tag_rel = rd.checked_varint(idx)
+                                val tag_len = rd.checked_varint(idx)
+                                val labels_rel = rd.checked_varint(idx)
+                                val labels_len = rd.checked_varint(idx)
+                                val body_rel = rd.checked_varint(idx)
+                                val body_len = rd.checked_varint(idx)
+                                if rd.failed() { break }
+                                if line_at > arena.len() || line_len > arena.len() - line_at { break }
                                 val kind = ((flags >> 1u64) & 7u64) as u32
                                 examined = examined + 1u64
 

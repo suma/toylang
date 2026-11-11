@@ -1439,16 +1439,23 @@ pub fn decode_records(rb: Span<u8>, recs_len: u64, n: u64,
     var rd = ByteReader::new(recs_len)
     var line_at: u64 = 0u64
     var r: u64 = 0u64
+    if !window_ok(rb, 0u64, recs_len) { return }
     while r < n && rd.remaining() > 0u64 {
-        val flags = rd.take_varint(rb)
-        val line_len = rd.take_varint(rb)
-        val ts = rd.take_varint(rb) as i64
-        val host_rel = rd.take_varint(rb)
-        val host_len = rd.take_varint(rb)
-        val tag_rel = rd.take_varint(rb)
-        val tag_len = rd.take_varint(rb)
+        val flags = rd.checked_varint(rb)
+        val line_len = rd.checked_varint(rb)
+        val ts = rd.checked_varint(rb) as i64
+        val host_rel = rd.checked_varint(rb)
+        val host_len = rd.checked_varint(rb)
+        val tag_rel = rd.checked_varint(rb)
+        val tag_len = rd.checked_varint(rb)
         # labels and body offsets
-        rd.skip_varints(rb, 4u64)
+        var skip: u64 = 0u64
+        while skip < 4u64 {
+            val unused = rd.checked_varint(rb)
+            skip = skip + 1u64
+        }
+        # A record cut off by the end of the table is not one.
+        if rd.failed() { return }
         rows.push(RecRow {
             line_at, ts,
             line_len: line_len as u32,
@@ -1478,18 +1485,31 @@ pub fn decode_records(rb: Span<u8>, recs_len: u64, n: u64,
 # the write and now is caught rather than decoded into
 # plausible-looking records.
 
+# Whether `[off, off + len)` lies inside `w` and its offsets fit the
+# 32 bits `record::pack_span` keeps.
+#
+# The sections are read on trust: their bytes are CRC-checked after
+# expansion, but a file made to be read wrong still reaches here, and
+# so would any bug in the writer. So every count, length and offset a
+# section states is checked against the section before it is used
+# (`ByteReader::checked_*`), and a section that does not add up reads
+# as empty -- the same answer as a segment without one.
+pub fn window_ok(w: Span<u8>, off: u64, len: u64) -> bool {
+    off <= w.len() && len <= w.len() - off && off + len < 4294967296u64
+}
+
 pub fn term_spans(traw: Span<u8>, raw_len: u64) -> Vec<u64> {
     var spans: Vec<u64> = Vec::new()
-    if raw_len >= 4u64 {
+    if raw_len < 4u64 || !window_ok(traw, 0u64, raw_len) { return spans }
     var rd = ByteReader::new(raw_len)
-    val n = rd.take_u32(traw)
+    val n = rd.checked_u32(traw)
     var i: u64 = 0u64
-    while i < n {
-        val len = rd.take_varint(traw)
-        spans.push(record::pack_span(rd.position(), len))
-        rd.seek(rd.position() + len)
+    while i < n && !rd.failed() {
+        val len = rd.checked_varint(traw)
+        val at = rd.position()
+        rd.checked_skip(len)
+        if !rd.failed() { spans.push(record::pack_span(at, len)) }
         i = i + 1u64
-    }
     }
     spans
 }
@@ -1497,14 +1517,15 @@ pub fn term_spans(traw: Span<u8>, raw_len: u64) -> Vec<u64> {
 # The id of a term, or `TERM_NONE`.
 pub fn term_id_of(traw: Span<u8>, raw_len: u64, want: Span<u8>, want_len: u64) -> u64 {
     var out = TERM_NONE
-    if raw_len < 4u64 { return out }
+    if raw_len < 4u64 || !window_ok(traw, 0u64, raw_len) { return out }
     var rd = ByteReader::new(raw_len)
-    val n = rd.take_u32(traw)
+    val n = rd.checked_u32(traw)
     var i: u64 = 0u64
-    while i < n {
-        val len = rd.take_varint(traw)
+    while i < n && !rd.failed() {
+        val len = rd.checked_varint(traw)
         val at = rd.position()
-        if len == want_len && out == TERM_NONE {
+        rd.checked_skip(len)
+        if !rd.failed() && len == want_len && out == TERM_NONE {
             var same = true
             var k: u64 = 0u64
             while k < len && same {
@@ -1515,30 +1536,30 @@ pub fn term_id_of(traw: Span<u8>, raw_len: u64, want: Span<u8>, want_len: u64) -
             }
             if same { out = i }
         }
-        rd.seek(at + len)
         i = i + 1u64
     }
+    if rd.failed() { return TERM_NONE }
     out
 }
 
 # The links whose `from` is `from_id`.
 pub fn links_of(lraw: Span<u8>, lraw_len: u64, from_id: u64,
                 out_to: &mut Vec<u32>, out_count: &mut Vec<u32>) -> u64 {
-    if lraw_len < 4u64 { return 0u64 }
+    if lraw_len < 4u64 || !window_ok(lraw, 0u64, lraw_len) { return 0u64 }
     var rd = ByteReader::new(lraw_len)
-    val groups = rd.take_u32(lraw)
+    val groups = rd.checked_u32(lraw)
     var found: u64 = 0u64
     var g: u64 = 0u64
-    while g < groups {
-        val from = rd.take_varint(lraw)
-        val n = rd.take_varint(lraw)
+    while g < groups && !rd.failed() {
+        val from = rd.checked_varint(lraw)
+        val n = rd.checked_varint(lraw)
         var k: u64 = 0u64
-        while k < n {
+        while k < n && !rd.failed() {
             # `to` is a keyword (the `for a to b` form), so the
             # binding is `dst`.
-            val dst = rd.take_varint(lraw)
-            val c = rd.take_varint(lraw)
-            if from == from_id {
+            val dst = rd.checked_varint(lraw)
+            val c = rd.checked_varint(lraw)
+            if from == from_id && !rd.failed() {
                 out_to.push(dst as u32)
                 out_count.push(c as u32)
                 found = found + 1u64
@@ -1566,16 +1587,17 @@ pub struct Postings {
 
 pub fn term_postings(traw: Span<u8>, raw_len: u64, want: Span<u8>, want_len: u64) -> Postings {
     var out = Postings { found: false, doc_count: 0u64, at: 0u64, len: 0u64 }
-    if raw_len < 4u64 { return out }
+    if raw_len < 4u64 || !window_ok(traw, 0u64, raw_len) { return out }
     var rd = ByteReader::new(raw_len)
-    val n = rd.take_u32(traw)
+    val n = rd.checked_u32(traw)
 
     var hit: u64 = n
     var i: u64 = 0u64
-    while i < n {
-        val len = rd.take_varint(traw)
+    while i < n && !rd.failed() {
+        val len = rd.checked_varint(traw)
         val at = rd.position()
-        if len == want_len && hit == n {
+        rd.checked_skip(len)
+        if !rd.failed() && len == want_len && hit == n {
             var same = true
             var k: u64 = 0u64
             while k < len && same {
@@ -1586,7 +1608,6 @@ pub fn term_postings(traw: Span<u8>, raw_len: u64, want: Span<u8>, want_len: u64
             }
             if same { hit = i }
         }
-        rd.seek(at + len)
         i = i + 1u64
     }
 
@@ -1594,10 +1615,10 @@ pub fn term_postings(traw: Span<u8>, raw_len: u64, want: Span<u8>, want_len: u64
     var head_len: u64 = 0u64
     var head_count: u64 = 0u64
     i = 0u64
-    while i < n {
-        val doc_count = rd.take_varint(traw)
-        val post_off = rd.take_varint(traw)
-        val post_len = rd.take_varint(traw)
+    while i < n && !rd.failed() {
+        val doc_count = rd.checked_varint(traw)
+        val post_off = rd.checked_varint(traw)
+        val post_len = rd.checked_varint(traw)
         if i == hit {
             head_count = doc_count
             head_off = post_off
@@ -1605,8 +1626,10 @@ pub fn term_postings(traw: Span<u8>, raw_len: u64, want: Span<u8>, want_len: u64
         }
         i = i + 1u64
     }
-    val blob_len = rd.take_varint(traw)
+    val blob_len = rd.checked_varint(traw)
     val blob_at = rd.position()
+    if rd.failed() { return out }
+    if head_off > raw_len - blob_at || head_len > raw_len - blob_at - head_off { return out }
     if hit < n {
         out.found = true
         out.doc_count = head_count
@@ -1618,11 +1641,13 @@ pub fn term_postings(traw: Span<u8>, raw_len: u64, want: Span<u8>, want_len: u64
 
 # Decode a posting list into ascending record ordinals.
 pub fn decode_postings(traw: Span<u8>, at: u64, len: u64, out: &mut Vec<u32>) {
+    if !window_ok(traw, at, len) { return }
     var rd = ByteReader::new(at + len)
     rd.seek(at)
     var prev: u64 = 0u64
     while rd.remaining() > 0u64 {
-        val d = rd.take_varint(traw)
+        val d = rd.checked_varint(traw)
+        if rd.failed() { return }
         val v = prev + d
         out.push(v as u32)
         prev = v
@@ -1659,25 +1684,32 @@ pub fn term_keys(idx: Span<u8>, sec_off: u64, sec_len: u64) -> TermHits {
     var counts: Vec<u64> = Vec::new()
     var out = TermHits { names, counts, scanned: 0u64 }
     if sec_len > 0u64 {
+    if !window_ok(idx, sec_off, sec_len) { return out }
     var rd = ByteReader::new(sec_off + sec_len)
     rd.seek(sec_off)
-    val n = rd.take_u32(idx)
+    val n = rd.checked_u32(idx)
     out.scanned = n
 
+    # Every name takes at least a byte, so a count past what is left
+    # is damage, and must not size an allocation.
+    if n > rd.remaining() { return out }
     var spans: Vec<u64> = Vec::with_capacity(n + 1u64)
     var i: u64 = 0u64
-    while i < n {
-        val len = rd.take_varint(idx)
-        spans.push(record::pack_span(rd.position(), len))
-        rd.seek(rd.position() + len)
+    while i < n && !rd.failed() {
+        val len = rd.checked_varint(idx)
+        val at = rd.position()
+        rd.checked_skip(len)
+        spans.push(record::pack_span(at, len))
         i = i + 1u64
     }
+    if rd.failed() { return out }
 
     i = 0u64
     while i < n {
-        val doc_count = rd.take_varint(idx)
-        val post_off = rd.take_varint(idx)
-        val post_len = rd.take_varint(idx)
+        val doc_count = rd.checked_varint(idx)
+        val post_off = rd.checked_varint(idx)
+        val post_len = rd.checked_varint(idx)
+        if rd.failed() { break }
         val sp: u64 = spans.get(i)
         val at = record::span_start(sp)
         val len = record::span_len(sp)
@@ -1804,28 +1836,35 @@ pub fn terms_with_prefix(idx: Span<u8>, sec_off: u64, sec_len: u64, prefix: str)
     var counts: Vec<u64> = Vec::new()
     var out = TermHits { names, counts, scanned: 0u64 }
     if sec_len == 0u64 { return out }
+    if !window_ok(idx, sec_off, sec_len) { return out }
     var rd = ByteReader::new(sec_off + sec_len)
     rd.seek(sec_off)
-    val n = rd.take_u32(idx)
+    val n = rd.checked_u32(idx)
     out.scanned = n
 
     # Pass one: where each name is.
+    # Every name takes at least a byte, so a count past what is left
+    # is damage, and must not size an allocation.
+    if n > rd.remaining() { return out }
     var spans: Vec<u64> = Vec::with_capacity(n + 1u64)
     var i: u64 = 0u64
-    while i < n {
-        val len = rd.take_varint(idx)
-        spans.push(record::pack_span(rd.position(), len))
-        rd.seek(rd.position() + len)
+    while i < n && !rd.failed() {
+        val len = rd.checked_varint(idx)
+        val at = rd.position()
+        rd.checked_skip(len)
+        spans.push(record::pack_span(at, len))
         i = i + 1u64
     }
+    if rd.failed() { return out }
 
     # Pass two: the headers, in the same order.
     val plen = prefix.len()
     i = 0u64
     while i < n {
-        val doc_count = rd.take_varint(idx)
-        val post_off = rd.take_varint(idx)
-        val post_len = rd.take_varint(idx)
+        val doc_count = rd.checked_varint(idx)
+        val post_off = rd.checked_varint(idx)
+        val post_len = rd.checked_varint(idx)
+        if rd.failed() { break }
         val sp: u64 = spans.get(i)
         val at = record::span_start(sp)
         val len = record::span_len(sp)
@@ -1879,17 +1918,17 @@ pub struct ObjectSpan {
 
 pub fn object_span(oraw: Span<u8>, oraw_len: u64, id: u64) -> ObjectSpan {
     var out = ObjectSpan { found: false, first: 0i64, last: 0i64 }
-    if oraw_len >= 4u64 {
+    if oraw_len >= 4u64 && window_ok(oraw, 0u64, oraw_len) {
         var rd = ByteReader::new(oraw_len)
-        val n = rd.take_u32(oraw)
+        val n = rd.checked_u32(oraw)
         if id < n {
             var i: u64 = 0u64
-            while i <= id {
-                val has = rd.take_varint(oraw)
+            while i <= id && !rd.failed() {
+                val has = rd.checked_varint(oraw)
                 if has == 1u64 {
-                    val f = rd.take_varint(oraw)
-                    val span = rd.take_varint(oraw)
-                    if i == id {
+                    val f = rd.checked_varint(oraw)
+                    val span = rd.checked_varint(oraw)
+                    if i == id && !rd.failed() {
                         out.found = true
                         out.first = f as i64
                         out.last = (f + span) as i64
@@ -1910,20 +1949,26 @@ pub fn terms_matching(idx: Span<u8>, sec_off: u64, sec_len: u64,
     var lens: Vec<u64> = Vec::new()
     var out = TermMatches { at: ats, len: lens, scanned: 0u64, hits: 0u64 }
     if sec_len > 0u64 {
+    if !window_ok(idx, sec_off, sec_len) { return out }
     var rd = ByteReader::new(sec_off + sec_len)
     rd.seek(sec_off)
-    val n = rd.take_u32(idx)
+    val n = rd.checked_u32(idx)
     out.scanned = n
 
     # Pass one: where each name is.
+    # Every name takes at least a byte, so a count past what is left
+    # is damage, and must not size an allocation.
+    if n > rd.remaining() { return out }
     var spans: Vec<u64> = Vec::with_capacity(n + 1u64)
     var i: u64 = 0u64
-    while i < n {
-        val len = rd.take_varint(idx)
-        spans.push(record::pack_span(rd.position(), len))
-        rd.seek(rd.position() + len)
+    while i < n && !rd.failed() {
+        val len = rd.checked_varint(idx)
+        val at = rd.position()
+        rd.checked_skip(len)
+        spans.push(record::pack_span(at, len))
         i = i + 1u64
     }
+    if rd.failed() { return out }
 
     # Pass two: the headers, in the same order. The offsets are
     # relative to the blob, whose start is only known after the whole
@@ -1932,9 +1977,10 @@ pub fn terms_matching(idx: Span<u8>, sec_off: u64, sec_len: u64,
     val plen = prefix.len()
     i = 0u64
     while i < n {
-        val doc_count = rd.take_varint(idx)
-        val post_off = rd.take_varint(idx)
-        val post_len = rd.take_varint(idx)
+        val doc_count = rd.checked_varint(idx)
+        val post_off = rd.checked_varint(idx)
+        val post_len = rd.checked_varint(idx)
+        if rd.failed() { break }
         val sp: u64 = spans.get(i)
         val at = record::span_start(sp)
         val len = record::span_len(sp)
@@ -1948,7 +1994,7 @@ pub fn terms_matching(idx: Span<u8>, sec_off: u64, sec_len: u64,
         }
         i = i + 1u64
     }
-    val blob_len = rd.take_varint(idx)
+    val blob_len = rd.checked_varint(idx)
     val blob_at = rd.position()
     var k: u64 = 0u64
     while k < rel.size() {
@@ -2070,15 +2116,15 @@ pub fn verify(base: str, crc: &Crc32) -> Result<VerifyReport, IoError> {
                     if crc.of(rb, 0u64, h.recs_len) != h.recs_crc { report.ok = false }
                     var walk = ByteReader::new(h.recs_len)
                     var seen: u64 = 0u64
-                    while walk.remaining() > 0u64 {
+                    while walk.remaining() > 0u64 && !walk.failed() {
                         var k: u64 = 0u64
                         while k < 11u64 {
-                            val v = walk.take_varint(rb)
+                            val v = walk.checked_varint(rb)
                             k = k + 1u64
                         }
                         seen = seen + 1u64
                     }
-                    if seen != h.records { report.ok = false }
+                    if walk.failed() || seen != h.records { report.ok = false }
                 }
                 Option::None => { report.ok = false }
             }

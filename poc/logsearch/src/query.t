@@ -811,8 +811,12 @@ pub fn search(dir: str, segs: &Vec<String>, q: &Query, crc: &Crc32,
                                 val dated = (flags & 1u64) != 0u64
                                 val kind = ((flags >> 1u64) & 7u64) as u32
 
-                                examined = examined + 1u64
-                                if matches(q, body, line_at, line_len, kind, ts, dated) {
+                                # The record table is read without a
+                                # checksum: a row that points outside
+                                # the arena is damage, not a line.
+                                val inside = line_at <= body.len() && line_len <= body.len() - line_at
+                                if inside { examined = examined + 1u64 }
+                                if inside && matches(q, body, line_at, line_len, kind, ts, dated) {
                                     matched = matched + 1u64
                                     if hits.size() < MAX_HITS {
                                         val hit = Hit { ts, ord: hits.size() }

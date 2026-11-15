@@ -41,7 +41,7 @@ usage:
   toy run   [PATH] [--release] [--codegen=cranelift|llvm] [--backend aot|jit|vm|tree|all] [--heap-check=MODE] [--format=text|json] [-v] [-- ARGS...]
   toy check [PATH] [--backend aot|vm] [--profile=compile] [--format=text|json|short] [-v]
   toy fix   [PATH] [--dry-run] [--format=text|json]
-  toy verify [PATH] [--stdlib] [--format=text|json]
+  toy verify [PATH] [--stdlib] [--inline] [--format=text|json]
                                  (inputs that make a function trap, found by an SMT
                                   solver and replayed; needs z3 or TOY_SMT_SOLVER)
   toy query type|def|refs FILE:LINE:COL... [--in PATH] [--format=text|json]
@@ -166,6 +166,9 @@ struct Args {
     dry_run: bool,
     /// `toy verify --stdlib`: analyse the stdlib's functions too.
     stdlib: bool,
+    /// `toy verify --inline`: follow callee bodies even where a proved
+    /// `ensures` could stand for them (VERIFY_PROOF_CONTROL §5).
+    inline: bool,
     /// `--format=short`: one diagnostic per line (`toy check` only).
     short: bool,
 }
@@ -284,6 +287,9 @@ fn main() {
     if args.stdlib && command != "verify" {
         fail("--stdlib widens what `toy verify` analyses; only `toy verify` takes it");
     }
+    if args.inline && command != "verify" {
+        fail("--inline changes how `toy verify` reads calls; only `toy verify` takes it");
+    }
     if args.dry_run && command != "fix" {
         fail("--dry-run reports the edits `toy fix` would make; only `toy fix` takes it");
     }
@@ -378,6 +384,7 @@ fn parse_args(argv: &[String], takes_subject: bool) -> Result<Args, String> {
         heap_quarantine: None,
         dry_run: false,
         stdlib: false,
+        inline: false,
         short: false,
     };
     let mut i = 0usize;
@@ -406,6 +413,7 @@ fn parse_args(argv: &[String], takes_subject: bool) -> Result<Args, String> {
             "--check" => a.check_contracts = true,
             "--dry-run" => a.dry_run = true,
             "--stdlib" => a.stdlib = true,
+            "--inline" => a.inline = true,
             _ if arg.starts_with("--heap-check=") => {
                 a.heap_check = Some(HeapMode::parse(&arg["--heap-check=".len()..])?);
             }
@@ -993,6 +1001,7 @@ fn cmd_verify(args: &Args) -> Result<(), String> {
             session.string_interner_mut(),
             &solver,
             &select,
+            &interpreter::verify::VerifyOptions { inline: args.inline },
         )?;
         found += report.findings.len();
         if args.json {

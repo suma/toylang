@@ -182,6 +182,14 @@ pub struct VerifyReport {
     pub findings: Vec<Finding>,
 }
 
+/// How `toy verify` runs.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VerifyOptions {
+    /// Follow callee bodies even where a proved `ensures` could stand
+    /// for them (VERIFY_PROOF_CONTROL §5).
+    pub inline: bool,
+}
+
 /// Analyse every function `select` accepts (it gets the function and
 /// the path of the file it is written in).
 pub fn verify_program(
@@ -189,6 +197,7 @@ pub fn verify_program(
     interner: &mut DefaultStringInterner,
     solver_path: &std::path::PathBuf,
     select: &dyn Fn(&Function, &str) -> bool,
+    options: &VerifyOptions,
 ) -> Result<VerifyReport, String> {
     let solver_version =
         solver::version(solver_path).unwrap_or_else(|| solver_path.display().to_string());
@@ -226,9 +235,9 @@ pub fn verify_program(
     }
     qualified.retain(|k, _| qualified_seen.get(k) == Some(&1));
 
-    let mut functions = Vec::new();
-    let mut findings = Vec::new();
-    for function in &program.function {
+    // The functions to analyse, with their report names.
+    let mut targets: Vec<(usize, String, bool)> = Vec::new();
+    for (i, function) in program.function.iter().enumerate() {
         let name = interner.resolve(function.name).unwrap_or("?").to_string();
         let is_verify_block = name.starts_with(frontend::ast::VERIFY_FUNCTION_PREFIX);
         if (name.starts_with("__test_") && !is_verify_block) || function.is_extern {
@@ -250,20 +259,99 @@ pub fn verify_program(
         if !select(function, file) {
             continue;
         }
-        let skip = if is_verify_block { None } else { skip_reason(function) };
-        let status = match skip {
-            Some(reason) => FunctionStatus::Skipped(reason),
+        targets.push((i, name, is_verify_block));
+    }
+
+    // VERIFY_PROOF_CONTROL §5: callees before callers, so a caller can
+    // stand a call on the callee's `ensures` once they are proved.
+    let index_of: HashMap<*const Function, usize> =
+        program.function.iter().enumerate().map(|(i, f)| (Rc::as_ptr(f), i)).collect();
+    let order = {
+        let probe = Engine::new(program, interner, &fn_returns, &callees, &qualified);
+        let wanted: HashSet<usize> = targets.iter().map(|t| t.0).collect();
+        let mut done: HashSet<usize> = HashSet::default();
+        let mut order: Vec<usize> = Vec::new();
+        fn visit(
+            i: usize,
+            probe: &Engine<'_>,
+            program: &File,
+            index_of: &HashMap<*const Function, usize>,
+            wanted: &HashSet<usize>,
+            done: &mut HashSet<usize>,
+            order: &mut Vec<usize>,
+        ) {
+            if !done.insert(i) {
+                return;
+            }
+            for callee in probe.called_functions(&program.function[i]) {
+                if let Some(&j) = index_of.get(&Rc::as_ptr(&callee)) {
+                    if wanted.contains(&j) {
+                        visit(j, probe, program, index_of, wanted, done, order);
+                    }
+                }
+            }
+            order.push(i);
+        }
+        for t in &targets {
+            visit(t.0, &probe, program, &index_of, &wanted, &mut done, &mut order);
+        }
+        order
+    };
+
+    // The functions whose `ensures` this run proved, all of them.
+    let mut contracts: HashSet<*const Function> = HashSet::default();
+    let mut results: HashMap<usize, (FunctionResult, Vec<Finding>)> = HashMap::default();
+    for i in order {
+        let Some((_, name, is_verify_block)) = targets.iter().find(|t| t.0 == i) else { continue };
+        let function = &program.function[i];
+        let skip = if *is_verify_block { None } else { skip_reason(function) };
+        let (status, found) = match skip {
+            Some(reason) => (FunctionStatus::Skipped(reason), Vec::new()),
             None => {
                 let mut engine = Engine::new(program, interner, &fn_returns, &callees, &qualified);
+                if !options.inline {
+                    engine.contracts = contracts.clone();
+                    engine.current = Some(Rc::as_ptr(function));
+                }
                 engine.explore(function);
-                let outcome = engine.query(&mut solver, &shared, function, &name)?;
-                findings.extend(outcome.findings);
-                outcome.status
+                let outcome = engine.query(&mut solver, &shared, function, name)?;
+                (outcome.status, outcome.findings)
             }
         };
-        functions.push(FunctionResult { function: name, status });
+        if let FunctionStatus::Analyzed { goals, truncated: false, .. } = &status {
+            let ensures_proved = goals
+                .iter()
+                .filter(|g| matches!(g.kind, GoalKind::Ensures(_)))
+                .all(|g| g.status == GoalStatus::Proved);
+            if ensures_proved && contract_callable(function) {
+                contracts.insert(Rc::as_ptr(function));
+            }
+        }
+        results.insert(i, (FunctionResult { function: name.clone(), status }, found));
+    }
+    let mut functions = Vec::new();
+    let mut findings = Vec::new();
+    for (i, ..) in &targets {
+        if let Some((result, found)) = results.remove(i) {
+            functions.push(result);
+            findings.extend(found);
+        }
     }
     Ok(VerifyReport { solver: solver_version, functions, findings })
+}
+
+/// Whether a call of `f` can be read from its contract: it has an
+/// `ensures`, takes integers and `bool` by value, returns one or
+/// nothing, and does not read `old(..)` (VERIFY_PROOF_CONTROL §5.1).
+fn contract_callable(f: &Function) -> bool {
+    let scalar = |t: &TypeDecl| int_of(t).is_some() || matches!(t, TypeDecl::Bool);
+    !f.ensures.is_empty()
+        && f.old_exprs.is_empty()
+        && f.parameter.iter().all(|(_, t)| scalar(t))
+        && match &f.return_type {
+            None | Some(TypeDecl::Unit) => true,
+            Some(t) => scalar(t),
+        }
 }
 
 fn skip_reason(function: &Function) -> Option<String> {
@@ -569,6 +657,14 @@ struct Engine<'a> {
     int_decls: HashMap<String, String>,
     /// How the `assert` being evaluated is to be asked.
     mode: ProofMode,
+    /// Callees whose `ensures` this run proved: a call of one is read
+    /// from its contract (VERIFY_PROOF_CONTROL §5).
+    contracts: HashSet<*const Function>,
+    /// The function analysed: a call of itself is read from its own
+    /// contract (induction), when it can be.
+    current: Option<*const Function>,
+    /// A call on the way was read from a contract.
+    used_contract: bool,
 }
 
 impl<'a> Engine<'a> {
@@ -600,6 +696,9 @@ impl<'a> Engine<'a> {
             ufs: HashSet::default(),
             int_decls: HashMap::default(),
             mode: ProofMode::Default,
+            contracts: HashSet::default(),
+            current: None,
+            used_contract: false,
         }
     }
 
@@ -1270,6 +1369,17 @@ impl<'a> Engine<'a> {
                     }
                     return vec![(st, v)];
                 }
+                if let Some(f) = self.by_contract(self.callees.get(&callee).cloned()) {
+                    let written = self.mut_borrowed(&arg_list);
+                    let mut out = Vec::new();
+                    for (s, vals) in self.eval_seq(st, &arg_list) {
+                        for (mut r, v) in self.contract_call(s, e, &f, vals) {
+                            self.havoc(&mut r, &written);
+                            out.push((r, v));
+                        }
+                    }
+                    return out;
+                }
                 if let Some(f) = self.inlinable(callee) {
                     let written = self.mut_borrowed(&arg_list);
                     let mut out = Vec::new();
@@ -1315,6 +1425,17 @@ impl<'a> Engine<'a> {
             }
             Expr::AssociatedFunctionCall(module, name, args) => {
                 let args = args.clone();
+                if let Some(f) = self.by_contract(self.qualified.get(&(*module, *name)).cloned()) {
+                    let written = self.mut_borrowed(&args);
+                    let mut out = Vec::new();
+                    for (s, vals) in self.eval_seq(st, &args) {
+                        for (mut r, v) in self.contract_call(s, e, &f, vals) {
+                            self.havoc(&mut r, &written);
+                            out.push((r, v));
+                        }
+                    }
+                    return out;
+                }
                 if let Some(f) = self.inlinable_qualified(*module, *name) {
                     let written = self.mut_borrowed(&args);
                     let mut out = Vec::new();
@@ -1504,6 +1625,92 @@ impl<'a> Engine<'a> {
             self.children(expr, &mut stack);
         }
         false
+    }
+
+    /// `f`, when a call of it is to be read from its contract: its
+    /// `ensures` were proved in this run, or it is the function being
+    /// analysed (a recursive call, by induction).
+    fn by_contract(&self, f: Option<Rc<Function>>) -> Option<Rc<Function>> {
+        let f = f?;
+        let ptr = Rc::as_ptr(&f);
+        let mine = self.current == Some(ptr) && contract_callable(&f);
+        (self.contracts.contains(&ptr) || mine).then_some(f)
+    }
+
+    /// A call of `f` read from its contract (VERIFY_PROOF_CONTROL §5):
+    /// its `requires` is a goal here, the result is a new value, and
+    /// its `ensures` -- over the arguments and that value -- is assumed.
+    fn contract_call(&mut self, st: State, site: ExprRef, f: &Rc<Function>, args: Vec<Sym>) -> Vec<(State, Sym)> {
+        self.used_contract = true;
+        let mut cs = st;
+        let caller_scopes = std::mem::replace(&mut cs.scopes, vec![HashMap::default()]);
+        for ((name, ty), value) in f.parameter.iter().zip(args) {
+            let value = match value {
+                Sym::Unknown => self.fresh_for_type(ty),
+                v => v,
+            };
+            cs.declare(*name, value);
+        }
+        for clause in &f.requires {
+            let results = self.eval_quiet(cs.clone(), clause);
+            let v = match results.as_slice() {
+                [(_, v @ Sym::Bool(..))] => v.clone(),
+                _ => Sym::Unknown,
+            };
+            self.obligate_bool(&mut cs, site, GoalKind::CallRequires(f.name), &v);
+        }
+        let result = match &f.return_type {
+            Some(ty) => self.fresh_for_type(ty),
+            None => Sym::Unknown,
+        };
+        if let Some(r) = self.interner.get("result") {
+            cs.declare(r, result.clone());
+        }
+        let mut states = vec![cs];
+        for clause in &f.ensures {
+            let mut next = Vec::new();
+            for s in states {
+                for (mut s2, v) in self.eval_quiet(s, clause) {
+                    s2.assume_bool(&v, true);
+                    next.push(s2);
+                }
+            }
+            states = self.cap(next);
+        }
+        states
+            .into_iter()
+            .map(|mut s| {
+                s.scopes = caller_scopes.clone();
+                (s, result.clone())
+            })
+            .collect()
+    }
+
+    /// The functions `function`'s body calls by name (for the order the
+    /// functions are analysed in).
+    fn called_functions(&self, function: &Function) -> Vec<Rc<Function>> {
+        let mut out = Vec::new();
+        let mut stack = Vec::new();
+        if let Some(stmt) = self.stmt(&function.code) {
+            stmt_children(stmt, &mut stack);
+        }
+        let mut seen: HashSet<ExprRef> = HashSet::default();
+        while let Some(e) = stack.pop() {
+            if !seen.insert(e) {
+                continue;
+            }
+            let Some(expr) = self.expr(&e) else { continue };
+            let callee = match expr {
+                Expr::Call(name, _) => self.callees.get(name),
+                Expr::AssociatedFunctionCall(m, name, _) => self.qualified.get(&(*m, *name)),
+                _ => None,
+            };
+            if let Some(f) = callee {
+                out.push(f.clone());
+            }
+            self.children(expr, &mut stack);
+        }
+        out
     }
 
     /// Run `f`'s body in place of the call at `site`, with the
@@ -2158,6 +2365,7 @@ impl<'a> Engine<'a> {
                             GoalKind::InvariantKept => {
                                 "not inductive: an iteration from some state the invariant allows breaks it (strengthen the invariant)"
                             }
+                            _ if self.used_contract => "a counterexample exists, but running its inputs did not fail: a fact is missing (a loop invariant too weak, or a callee read from its `ensures` says too little: strengthen it, or `--inline` to follow its body)",
                             _ => "a counterexample exists, but running its inputs did not fail: a fact is missing (a loop invariant too weak, or a callee's result the encoder does not know)",
                         });
                         // Ask for a different input next time.

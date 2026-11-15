@@ -239,10 +239,12 @@ cargo run -q -p toy -- query callers twice --in mypkg   # / callees
 # `ensures`・ループの `invariant` の違反) を SMT ソルバ (z3、`TOY_SMT_SOLVER` で差し替え) で
 # 探し、tree-walker で再実行して確かめたものだけを E0051 (警告) で出す。証明できた契約は
 # proved と出る (SMT §11 / §12)。引数が整数 / bool の自由関数と `verify` ブロック (エントリと
-# tests/*.t) が対象。呼ばれた関数は本体を追う (requires は呼び出し点の義務)。見つかれば exit 1。
+# tests/*.t) が対象。呼ばれた関数は本体を追う (requires は呼び出し点の義務) が、同じ実行で `ensures` が
+# 全部 proved になった関数 (引数と戻り値が整数・bool、`old` なし) の呼び出しは契約で扱う (自己再帰は帰納法。
+# `--inline` で常に本体を追う、VERIFY_PROOF_CONTROL §5)。見つかれば exit 1。
 # 目標はまず整数で聞き、経路のどの演算も巻かないと同じ問いで示せたときだけ整数で証明する
 # (JSON の `proved_by: "int"`、それ以外はビット列で聞く。`TOY_VERIFY_INT_STAGE=0` で切る、VERIFY_PROOF_CONTROL §2)
-cargo run -q -p toy -- verify mypkg [--stdlib] [--format=text|json]
+cargo run -q -p toy -- verify mypkg [--stdlib] [--inline] [--format=text|json]
 cargo run -q -p toy -- clean mypkg [--all] [--format=text|json]   # 出力を消す (--all は build/ ごと)
 cargo run -q -p toy -- version [-v] [--format=text|json]         # 各部の version / git rev / パス
 # パスが無い行は同じ行に色つきで警告する。stdlib の revision は実行時に

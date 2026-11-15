@@ -13,6 +13,7 @@
 
 ### 2026-11-15
 
+- **VERIFY-PROOF-CONTROL — Verus の手法 4 つを `toy verify` に: 整数の段 (巻かないと同じ問いで示せたときだけ整数で証明)、`assert(c, m) by bit_vector` / `by nonlinear_arith` / `by { P }`、同じ実行で証明された `ensures` で呼び出しを区切る (`--inline` で展開)。[`VERIFY_PROOF_CONTROL.md`](VERIFY_PROOF_CONTROL.md)**
 - **NARROW-SHIFT — 全ての整数幅をシフトでき、量は幅で割った余り (IR VM と tree-walker を cranelift に揃えた)。90099cfd から移植**
 
 ### 2026-10-17
@@ -275,12 +276,6 @@
 - [`todo_done.md`](todo_done.md) に移した (1 行サマリのまま)。
 
 ## 未実装 📋
-
-### 検証 (`toy verify`)
-
-- **VERIFY-PROOF-CONTROL** — Verus の手法 4 つ: 整数の段 (巻かないと言えたときだけ整数で聞く)、
-  `assert(c, m) by bit_vector` / `by nonlinear_arith`、`assert(c, m) by { P }`、証明された `ensures` で
-  呼び出しを区切る (`--inline` で展開)。[`VERIFY_PROOF_CONTROL.md`](VERIFY_PROOF_CONTROL.md)
 
 ### 型・所有権 (NEW-TYPE-SYSTEM)
 

@@ -51,8 +51,13 @@ fn have_solver() -> bool {
 
 /// The JSON report and the exit code.
 fn verify(pkg: &Pkg) -> (serde_json::Value, i32) {
+    verify_with(pkg, &[])
+}
+
+fn verify_with(pkg: &Pkg, extra: &[&str]) -> (serde_json::Value, i32) {
     let out = Command::new(toy_bin())
         .args(["verify", "--format=json"])
+        .args(extra)
         .arg(&pkg.0)
         .env("TOYLANG_CORE_MODULES", stdlib())
         .output()
@@ -750,4 +755,71 @@ fn proof_goal(x: u64) -> u64 {
     assert!(kept.iter().all(|g| g["status"] == "proved"), "the condition is kept: {kept:?}");
     let inner = goal(&doc, "proof_goal", "underflow");
     assert!(inner.iter().all(|g| g["status"] == "refuted"), "a trap inside P is a goal: {inner:?}");
+}
+
+/// VERIFY_PROOF_CONTROL §5: a call of a function whose `ensures` this
+/// run proved is read from that contract; a broken or unproved one is
+/// followed into its body, so it never makes a caller proved. `--inline`
+/// follows every body.
+#[test]
+fn calls_stand_on_proved_contracts() {
+    if !have_solver() {
+        return;
+    }
+    let src = format!(
+        "{}{MAIN}",
+        r#"
+fn double(x: u32) -> u64
+    ensures result == (x as u64) * 2u64
+{
+    (x as u64) + (x as u64)
+}
+
+fn weak(x: u32) -> u64
+    ensures result >= 0u64
+{
+    (x as u64) * 2u64
+}
+
+fn broken(x: u32) -> u64
+    ensures result >= 2u64 * (x as u64) + 1u64
+{
+    (x as u64) * 2u64
+}
+
+fn use_double(x: u32) -> u64 {
+    val d = double(x)
+    d - (x as u64)
+}
+
+fn use_weak(x: u32) -> u64 {
+    val d = weak(x)
+    d - (x as u64)
+}
+
+fn use_broken(x: u32) -> u64 {
+    val d = broken(x)
+    d - (2u64 * (x as u64) + 1u64)
+}
+"#
+    );
+    let pkg = package("contracts_cut", &src);
+    let (doc, _) = verify(&pkg);
+    let proved = |doc: &serde_json::Value, f: &str| goal(doc, f, "underflow").iter().all(|g| g["status"] == "proved");
+    assert!(goal(&doc, "broken", "ensures").iter().all(|g| g["status"] == "refuted"), "{doc}");
+    assert!(proved(&doc, "use_double"), "a proved contract stands for the call: {doc}");
+    let weak = goal(&doc, "use_weak", "underflow");
+    assert!(
+        weak.iter().all(|g| g["status"] == "unproved" && g["reason"].as_str().unwrap().contains("--inline")),
+        "a weak contract says too little: {weak:?}"
+    );
+    // `broken`'s `ensures` would prove this; its body (2x) does not.
+    // (Not refuted either: on replay `broken`'s own `ensures` stops the
+    // run before the subtraction.)
+    let broken = goal(&doc, "use_broken", "underflow");
+    assert!(broken.iter().all(|g| g["status"] != "proved"), "a broken contract must not be used: {broken:?}");
+
+    let (inlined, _) = verify_with(&pkg, &["--inline"]);
+    assert!(proved(&inlined, "use_weak"), "--inline follows the body: {inlined}");
+    assert!(proved(&inlined, "use_double"), "{inlined}");
 }

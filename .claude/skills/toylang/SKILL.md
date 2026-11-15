@@ -46,6 +46,8 @@ PostToolUse フック)。差し戻されたら、その行を直してから先�
    (`toy test` では乱数で 100 回、`toy verify` では全入力)
    証明の手がかりは `assert(c, m) by nonlinear_arith` (積の性質) /
    `by bit_vector` / `by { P }` (P の事実は `c` の証明にだけ使う)
+   呼び出しは呼ぶ先の proved な `ensures` だけで扱われる (`--inline` で本体を追う)。
+   呼び出し元で要る性質は呼ぶ先の `ensures` に書く
 
 **`toy` はパッケージ単位で動く**: `main.t` か `src/` を持つディレクトリ
 (その中の `.t` ファイルを渡してもよい)。単独の `.t` だけを置いた場所では

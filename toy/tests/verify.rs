@@ -585,3 +585,67 @@ fn a_missing_solver_is_named() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("cannot start SMT solver"), "{err}");
 }
+
+/// VERIFY_PROOF_CONTROL §2: the integer stage proves a goal only when
+/// the same query shows no operation on the path wraps. Goals broken by
+/// a wrap stay refuted; a goal over bits falls through to bit vectors.
+#[test]
+fn the_integer_stage_proves_only_what_does_not_wrap() {
+    if !have_solver() {
+        return;
+    }
+    let src = format!(
+        "{}{MAIN}",
+        r#"
+fn wrap_ge(a: u64, b: u64) -> u64
+    ensures result >= a
+{
+    a + b
+}
+
+fn wrap_branch(a: u64, b: u64) -> u64 {
+    val s = a + b
+    if s < a {
+        assert(false, "wrapped")
+    }
+    s
+}
+
+fn req_wrap(a: u64, b: u64) -> u64
+    requires a + b < 100u64
+    ensures result < 100u64
+{
+    a
+}
+
+fn cast_neg(x: u64) -> i64
+    ensures result >= 0i64
+{
+    x as i64
+}
+
+fn bits(x: u64) -> u64 {
+    val y = x & 1u64
+    assert(y <= 1u64, "low bit")
+    x
+}
+
+fn widen(x: u32, y: u32) -> u64
+    ensures result >= x as u64
+{
+    (x as u64) + (y as u64)
+}
+"#
+    );
+    let pkg = package("int_stage", &src);
+    let (doc, code) = verify(&pkg);
+    assert_eq!(code, 1, "{doc}");
+    for (f, kind) in [("wrap_ge", "ensures"), ("wrap_branch", "assert"), ("req_wrap", "ensures"), ("cast_neg", "ensures")] {
+        let g = goal(&doc, f, kind);
+        assert!(g.iter().all(|g| g["status"] == "refuted"), "`{f}` must stay refuted: {g:?}");
+    }
+    let bits = goal(&doc, "bits", "assert");
+    assert!(bits.iter().all(|g| g["status"] == "proved" && g["proved_by"] == "bit_vector"), "{bits:?}");
+    let widen = goal(&doc, "widen", "ensures");
+    assert!(widen.iter().all(|g| g["status"] == "proved" && g["proved_by"] == "int"), "{widen:?}");
+}

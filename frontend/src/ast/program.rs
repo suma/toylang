@@ -232,6 +232,13 @@ pub struct DeclarationSpan {
 pub const VERIFY_TRIAL_LABEL: &str = "__verify_trial";
 /// SMT §13.1: `val x: u8 = any()` calls `__verify_any_u8()`.
 pub const VERIFY_ANY_PREFIX: &str = "__verify_any_";
+/// VERIFY_PROOF_CONTROL §3 / §4: `assert(c, m) by bit_vector` is
+/// `assert(__proof_bit_vector(c), m)`; the `__proof_*` functions of
+/// `core/std/testing.t` return `c` and tell `toy verify` how to ask.
+pub const PROOF_MODE_PREFIX: &str = "__proof_";
+pub const PROOF_BIT_VECTOR: &str = "__proof_bit_vector";
+pub const PROOF_NONLINEAR_ARITH: &str = "__proof_nonlinear_arith";
+pub const PROOF_ASSERT_BY: &str = "__proof_assert_by";
 /// SMT §13.1: the generated function of `verify "name" { }` is
 /// `__test_verify_N` -- a test (so `toy test` runs it), told apart by
 /// the prefix.

@@ -145,6 +145,10 @@ pub struct Goal {
     pub kind: GoalKind,
     pub site: Option<SourceLocation>,
     pub status: GoalStatus,
+    /// How the goal was asked (`assert .. by MODE`).
+    pub mode: ProofMode,
+    /// For a proved goal: `int`, `nonlinear_arith` or `bit_vector`.
+    pub proved_by: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -306,13 +310,92 @@ fn int_type(w: u32, signed: bool) -> TypeDecl {
 }
 
 /// A symbolic value: an SMT term with the toylang type it stands for.
+///
+/// `t` is the bit-vector term (the language's meaning). `n` is the same
+/// value over the mathematical integers, when it can be written there
+/// (VERIFY_PROOF_CONTROL §2); it equals `t` read as a signed or
+/// unsigned integer whenever its `nowrap` conditions hold.
 #[derive(Clone, Debug)]
 enum Sym {
-    Int { w: u32, signed: bool, t: Rc<str> },
-    Bool(Rc<str>),
+    Int { w: u32, signed: bool, t: Rc<str>, n: Option<IntTerm> },
+    Bool(Rc<str>, Option<IntTerm>),
     /// A fixed-size array; the elements are not tracked.
     Array { len: u64, elem: Rc<TypeDecl> },
     Unknown,
+}
+
+/// A term over `Int` / `Bool` and what must hold for it to equal the
+/// bit-vector term it shadows: no operation it is built from wraps.
+/// Operands' conditions come before the operation's own, so each one
+/// reads only terms the ones before it made faithful.
+#[derive(Clone, Debug)]
+struct IntTerm {
+    term: Rc<str>,
+    nowrap: Rc<[Rc<str>]>,
+}
+
+impl IntTerm {
+    fn plain(term: impl Into<Rc<str>>) -> Self {
+        IntTerm { term: term.into(), nowrap: Rc::from(Vec::new()) }
+    }
+}
+
+/// `op` over the integer terms of `args`, with their conditions in
+/// order and `extra` (a condition on the result) last. `None` when an
+/// argument has no integer term.
+fn int_app(op: &str, args: &[&Option<IntTerm>], extra: Option<&dyn Fn(&str) -> String>) -> Option<IntTerm> {
+    let mut terms = Vec::new();
+    let mut nowrap: Vec<Rc<str>> = Vec::new();
+    for a in args {
+        let a = a.as_ref()?;
+        terms.push(a.term.to_string());
+        for c in a.nowrap.iter() {
+            if !nowrap.contains(c) {
+                nowrap.push(c.clone());
+            }
+        }
+    }
+    let term = if terms.is_empty() { op.to_string() } else { format!("({op} {})", terms.join(" ")) };
+    if let Some(f) = extra {
+        let c: Rc<str> = Rc::from(f(&term).as_str());
+        if !nowrap.contains(&c) {
+            nowrap.push(c);
+        }
+    }
+    Some(IntTerm { term: term.into(), nowrap: Rc::from(nowrap) })
+}
+
+fn int_not(a: &Option<IntTerm>) -> Option<IntTerm> {
+    int_app("not", &[a], None)
+}
+
+/// An integer literal in SMT-LIB (`(- 3)` for a negative one).
+fn int_lit(v: i128) -> String {
+    if v < 0 { format!("(- {})", v.unsigned_abs()) } else { v.to_string() }
+}
+
+/// Whether an integer term is a numeral (`3`, `(- 3)`): a product with
+/// one stays linear.
+fn is_int_numeral(t: &str) -> bool {
+    let t = t.strip_prefix("(- ").and_then(|r| r.strip_suffix(')')).unwrap_or(t);
+    !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The value of `bits` (a `w`-bit pattern) read with the given sign.
+fn int_value(bits: i128, w: u32, signed: bool) -> i128 {
+    let mask: u128 = if w >= 128 { u128::MAX } else { (1u128 << w) - 1 };
+    let u = (bits as u128) & mask;
+    if signed && w < 128 && u >> (w - 1) & 1 == 1 { u as i128 - (1i128 << w) } else { u as i128 }
+}
+
+/// `x` lies in the range of a `w`-bit integer of the given sign.
+fn in_range(w: u32, signed: bool, x: &str) -> String {
+    let (lo, hi) = if signed {
+        (-(1i128 << (w - 1)), (1i128 << (w - 1)) - 1)
+    } else {
+        (0, (1i128 << w) - 1)
+    };
+    format!("(and (<= {} {x}) (<= {x} {}))", int_lit(lo), int_lit(hi))
 }
 
 fn lit(value: i128, w: u32) -> String {
@@ -320,13 +403,57 @@ fn lit(value: i128, w: u32) -> String {
     format!("(_ bv{} {w})", (value as u128) & mask)
 }
 
+/// A literal as both terms: the bit pattern and the integer it means.
+fn lit_sym(value: i128, w: u32, signed: bool) -> Sym {
+    Sym::Int {
+        w,
+        signed,
+        t: lit(value, w).into(),
+        n: Some(IntTerm::plain(int_lit(int_value(value, w, signed)))),
+    }
+}
+
 fn signed_min(w: u32) -> String {
     format!("(_ bv{} {w})", 1u128 << (w - 1))
 }
 
+/// A boolean known only as a bit-vector term.
+fn bv_bool(t: impl Into<Rc<str>>) -> Sym {
+    Sym::Bool(t.into(), None)
+}
+
+/// A fact on a path: the bit-vector term, and its integer twin with
+/// the conditions under which the two agree.
+#[derive(Clone)]
+struct Fact {
+    bv: Rc<str>,
+    int: Option<IntTerm>,
+}
+
+/// How a goal is asked (VERIFY_PROOF_CONTROL §3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProofMode {
+    /// The integer stage first, then bit vectors.
+    Default,
+    /// Bit vectors only (`assert .. by bit_vector`).
+    BitVector,
+    /// The integer stage with real multiplication (`by nonlinear_arith`).
+    NonlinearArith,
+}
+
+impl ProofMode {
+    pub fn slug(self) -> Option<&'static str> {
+        match self {
+            ProofMode::Default => None,
+            ProofMode::BitVector => Some("bit_vector"),
+            ProofMode::NonlinearArith => Some("nonlinear_arith"),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct State {
-    pc: Vec<Rc<str>>,
+    pc: Vec<Fact>,
     scopes: Vec<HashMap<DefaultSymbol, Sym>>,
     /// The `any()` values drawn on this path, in the order drawn.
     draws: Vec<Draw>,
@@ -361,18 +488,34 @@ impl State {
         }
     }
 
-    fn assume(&mut self, term: &str) {
-        self.pc.push(Rc::from(term));
+    /// A fact with its integer twin.
+    fn assume2(&mut self, term: &str, int: Option<IntTerm>) {
+        self.pc.push(Fact { bv: Rc::from(term), int });
+    }
+
+    /// `b` (or its negation) holds from here on.
+    fn assume_bool(&mut self, b: &Sym, positive: bool) {
+        if let Sym::Bool(t, n) = b {
+            if positive {
+                self.assume2(t, n.clone());
+            } else {
+                self.assume2(&format!("(not {t})"), int_not(n));
+            }
+        }
     }
 }
 
 struct Obligation {
     site: ExprRef,
     kind: GoalKind,
-    pc: Vec<Rc<str>>,
+    pc: Vec<Fact>,
     /// `None` when the condition could not be encoded: the goal is then
     /// unproved whatever the other paths say.
     cond: Option<String>,
+    /// The same failure condition over the integers, for the integer
+    /// stage.
+    cond_int: Option<IntTerm>,
+    mode: ProofMode,
     draws: Vec<Draw>,
 }
 
@@ -418,6 +561,14 @@ struct Engine<'a> {
     /// `assert`s that check the arguments (see `argument_checks`):
     /// assumed, like `requires`, rather than goals.
     argument_checks: HashSet<ExprRef>,
+    /// Uninterpreted functions declared for the integer stage.
+    ufs: HashSet<String>,
+    /// The integer stage's declarations, sent with its queries only: a
+    /// bit-vector query that also sees integers loses z3's pure
+    /// bit-vector solver.
+    int_decls: HashMap<String, String>,
+    /// How the `assert` being evaluated is to be asked.
+    mode: ProofMode,
 }
 
 impl<'a> Engine<'a> {
@@ -446,6 +597,9 @@ impl<'a> Engine<'a> {
             returns: Vec::new(),
             closure_writes: HashSet::default(),
             argument_checks: HashSet::default(),
+            ufs: HashSet::default(),
+            int_decls: HashMap::default(),
+            mode: ProofMode::Default,
         }
     }
 
@@ -454,15 +608,35 @@ impl<'a> Engine<'a> {
     fn fresh_int(&mut self, w: u32, signed: bool) -> Sym {
         let n = format!("u{}", self.fresh);
         self.fresh += 1;
+        self.declare_int(&n, w, signed)
+    }
+
+    /// A bit-vector constant `n` and its integer twin `n_i`, which is in
+    /// the type's range (every real value is, so the axiom is true).
+    fn declare_int(&mut self, n: &str, w: u32, signed: bool) -> Sym {
+        let i = format!("{n}_i");
         self.decls.push(format!("(declare-const {n} (_ BitVec {w}))"));
-        Sym::Int { w, signed, t: Rc::from(n.as_str()) }
+        let decl = format!("(declare-const {i} Int)\n(assert {})", in_range(w, signed, &i));
+        self.int_decls.insert(i.clone(), decl);
+        Sym::Int { w, signed, t: Rc::from(n), n: Some(IntTerm::plain(i)) }
     }
 
     fn fresh_bool(&mut self) -> Sym {
         let n = format!("u{}", self.fresh);
         self.fresh += 1;
         self.decls.push(format!("(declare-const {n} Bool)"));
-        Sym::Bool(Rc::from(n.as_str()))
+        Sym::Bool(Rc::from(n.as_str()), Some(IntTerm::plain(n)))
+    }
+
+    /// An uninterpreted function over the integers standing for an
+    /// operation the integer stage does not model (`&`, `<<`, a signed
+    /// `/`, ...). Read as the real operation it is always faithful.
+    fn int_uf(&mut self, name: &str, arity: usize) -> String {
+        if self.ufs.insert(name.to_string()) {
+            let args = vec!["Int"; arity].join(" ");
+            self.int_decls.insert(name.to_string(), format!("(declare-fun {name} ({args}) Int)"));
+        }
+        name.to_string()
     }
 
     fn fresh_for_type(&mut self, ty: &TypeDecl) -> Sym {
@@ -486,7 +660,7 @@ impl<'a> Engine<'a> {
     fn fresh_like(&mut self, value: &Sym) -> Sym {
         match value {
             Sym::Int { w, signed, .. } => self.fresh_int(*w, *signed),
-            Sym::Bool(_) => self.fresh_bool(),
+            Sym::Bool(..) => self.fresh_bool(),
             other => other.clone(),
         }
     }
@@ -503,13 +677,23 @@ impl<'a> Engine<'a> {
         self.interner.resolve(sym).unwrap_or("")
     }
 
-    fn push_obligation(&mut self, st: &State, site: ExprRef, kind: GoalKind, cond: Option<String>) {
+    fn push_obligation(
+        &mut self,
+        st: &State,
+        site: ExprRef,
+        kind: GoalKind,
+        cond: Option<String>,
+        cond_int: Option<IntTerm>,
+    ) {
         if self.obligations.len() < MAX_OBLIGATIONS {
+            let mode = if kind == GoalKind::Assert { self.mode } else { ProofMode::Default };
             self.obligations.push(Obligation {
                 site,
                 kind,
                 pc: st.pc.clone(),
                 cond,
+                cond_int,
+                mode,
                 draws: st.draws.clone(),
             });
         } else {
@@ -517,12 +701,22 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// A goal `cond` must not hold here; past this point it did not.
-    fn obligate(&mut self, st: &mut State, site: ExprRef, kind: GoalKind, cond: String) {
+    /// A goal `cond` (its integer twin `cond_int`) must not hold here;
+    /// past this point it did not.
+    fn obligate(&mut self, st: &mut State, site: ExprRef, kind: GoalKind, cond: String, cond_int: Option<IntTerm>) {
         if self.collecting {
-            self.push_obligation(st, site, kind, Some(cond.clone()));
+            self.push_obligation(st, site, kind, Some(cond.clone()), cond_int.clone());
         }
-        st.assume(&format!("(not {cond})"));
+        st.assume2(&format!("(not {cond})"), int_not(&cond_int));
+    }
+
+    /// The goal that `b` holds here (`b` false is the failure).
+    fn obligate_bool(&mut self, st: &mut State, site: ExprRef, kind: GoalKind, b: &Sym) {
+        match b {
+            Sym::Bool(t, n) => self.obligate(st, site, kind, format!("(not {t})"), int_not(n)),
+            _ if self.collecting => self.push_obligation(st, site, kind, None, None),
+            _ => {}
+        }
     }
 
     fn cap<T>(&mut self, mut v: Vec<T>) -> Vec<T> {
@@ -549,11 +743,10 @@ impl<'a> Engine<'a> {
         for (i, (name, ty)) in function.parameter.iter().enumerate() {
             let p = format!("p{i}");
             let value = if let Some((w, signed)) = int_of(ty) {
-                self.decls.push(format!("(declare-const {p} (_ BitVec {w}))"));
-                Sym::Int { w, signed, t: Rc::from(p.as_str()) }
+                self.declare_int(&p, w, signed)
             } else {
                 self.decls.push(format!("(declare-const {p} Bool)"));
-                Sym::Bool(Rc::from(p.as_str()))
+                Sym::Bool(Rc::from(p.as_str()), Some(IntTerm::plain(p.as_str())))
             };
             self.params.push(p);
             st.declare(*name, value);
@@ -564,8 +757,8 @@ impl<'a> Engine<'a> {
         // it is not a counterexample (the replay would discard it too).
         for clause in &function.requires {
             let results = self.eval_quiet(st.clone(), clause);
-            if let [(_, Sym::Bool(t))] = results.as_slice() {
-                st.assume(t);
+            if let [(_, b @ Sym::Bool(..))] = results.as_slice() {
+                st.assume_bool(b, true);
             }
         }
         // `old(e)` is `__old_N`, evaluated on entry.
@@ -592,11 +785,11 @@ impl<'a> Engine<'a> {
             }
             for (k, clause) in function.ensures.iter().enumerate() {
                 for (s2, v) in self.eval_quiet(s.clone(), clause) {
-                    let cond = match v {
-                        Sym::Bool(t) => Some(format!("(not {t})")),
-                        _ => None,
+                    let (cond, cond_int) = match v {
+                        Sym::Bool(t, n) => (Some(format!("(not {t})")), int_not(&n)),
+                        _ => (None, None),
                     };
-                    self.push_obligation(&s2, *clause, GoalKind::Ensures(k), cond);
+                    self.push_obligation(&s2, *clause, GoalKind::Ensures(k), cond, cond_int);
                 }
             }
         }
@@ -714,13 +907,15 @@ impl<'a> Engine<'a> {
                     self.havoc(&mut body, &written);
                     body.scopes.push(HashMap::default());
                     let induction = match (&vals[0], &vals[1]) {
-                        (Sym::Int { w, signed, t: lo }, Sym::Int { t: hi, .. }) => {
+                        (Sym::Int { w, signed, t: lo, n: lo_n }, Sym::Int { t: hi, n: hi_n, signed: hs, .. }) => {
                             let (w, signed) = (*w, *signed);
+                            let same_sign = signed == *hs;
                             let i = self.fresh_int(w, signed);
-                            if let Sym::Int { t, .. } = &i {
+                            if let Sym::Int { t, n, .. } = &i {
                                 let (le, lt) = if signed { ("bvsle", "bvslt") } else { ("bvule", "bvult") };
-                                body.assume(&format!("({le} {lo} {t})"));
-                                body.assume(&format!("({lt} {t} {hi})"));
+                                let (lo_n, hi_n) = if same_sign { (lo_n.clone(), hi_n.clone()) } else { (None, None) };
+                                body.assume2(&format!("({le} {lo} {t})"), int_app("<=", &[&lo_n, n], None));
+                                body.assume2(&format!("({lt} {t} {hi})"), int_app("<", &[n, &hi_n], None));
                             }
                             i
                         }
@@ -777,9 +972,7 @@ impl<'a> Engine<'a> {
             self.havoc(&mut body, &written);
             self.frames.push(LoopFrame { label, breaks: Vec::new(), continues: Vec::new() });
             for (mut s, c) in self.eval(body, &head) {
-                if let Sym::Bool(t) = &c {
-                    s.assume(t);
-                }
+                s.assume_bool(&c, true);
                 self.eval(s, &block);
             }
             self.frames.pop();
@@ -798,9 +991,7 @@ impl<'a> Engine<'a> {
         self.havoc(&mut h, &written);
         self.frames.push(LoopFrame { label, breaks: Vec::new(), continues: Vec::new() });
         for (mut s, v) in self.eval_quiet(h.clone(), &head) {
-            if let Sym::Bool(t) = &v {
-                s.assume(t);
-            }
+            s.assume_bool(&v, true);
             let ends: Vec<State> = self.eval(s, &block).into_iter().map(|(s, _)| s).collect();
             let continues = std::mem::take(&mut self.frames.last_mut().expect("pushed").continues);
             // ... then again after the iteration: this is where the
@@ -816,9 +1007,7 @@ impl<'a> Engine<'a> {
         // false, or by a `break`.
         let mut out = Vec::new();
         for (mut s, v) in self.eval_quiet(h, &head) {
-            if let Sym::Bool(t) = &v {
-                s.assume(&format!("(not {t})"));
-            }
+            s.assume_bool(&v, false);
             out.push((s, Sym::Unknown));
         }
         out.extend(frame.breaks.into_iter().map(|s| (s, Sym::Unknown)));
@@ -976,17 +1165,17 @@ impl<'a> Engine<'a> {
         let Some(expr) = self.expr(&e) else { return vec![(st, Sym::Unknown)] };
         let one = |st: State, v: Sym| vec![(st, v)];
         match expr {
-            Expr::True => one(st, Sym::Bool(Rc::from("true"))),
-            Expr::False => one(st, Sym::Bool(Rc::from("false"))),
-            Expr::UInt64(v) => one(st, Sym::Int { w: 64, signed: false, t: lit(*v as i128, 64).into() }),
-            Expr::Int64(v) => one(st, Sym::Int { w: 64, signed: true, t: lit(*v as i128, 64).into() }),
-            Expr::UInt32(v) => one(st, Sym::Int { w: 32, signed: false, t: lit(*v as i128, 32).into() }),
-            Expr::Int32(v) => one(st, Sym::Int { w: 32, signed: true, t: lit(*v as i128, 32).into() }),
-            Expr::UInt16(v) => one(st, Sym::Int { w: 16, signed: false, t: lit(*v as i128, 16).into() }),
-            Expr::Int16(v) => one(st, Sym::Int { w: 16, signed: true, t: lit(*v as i128, 16).into() }),
-            Expr::UInt8(v) => one(st, Sym::Int { w: 8, signed: false, t: lit(*v as i128, 8).into() }),
-            Expr::Int8(v) => one(st, Sym::Int { w: 8, signed: true, t: lit(*v as i128, 8).into() }),
-            Expr::CharLiteral(v) => one(st, Sym::Int { w: 32, signed: false, t: lit(*v as i128, 32).into() }),
+            Expr::True => one(st, Sym::Bool(Rc::from("true"), Some(IntTerm::plain("true")))),
+            Expr::False => one(st, Sym::Bool(Rc::from("false"), Some(IntTerm::plain("false")))),
+            Expr::UInt64(v) => one(st, lit_sym(*v as i128, 64, false)),
+            Expr::Int64(v) => one(st, lit_sym(*v as i128, 64, true)),
+            Expr::UInt32(v) => one(st, lit_sym(*v as i128, 32, false)),
+            Expr::Int32(v) => one(st, lit_sym(*v as i128, 32, true)),
+            Expr::UInt16(v) => one(st, lit_sym(*v as i128, 16, false)),
+            Expr::Int16(v) => one(st, lit_sym(*v as i128, 16, true)),
+            Expr::UInt8(v) => one(st, lit_sym(*v as i128, 8, false)),
+            Expr::Int8(v) => one(st, lit_sym(*v as i128, 8, true)),
+            Expr::CharLiteral(v) => one(st, lit_sym(*v as i128, 32, false)),
             Expr::Identifier(name) => {
                 let v = st.lookup(*name).cloned().unwrap_or(Sym::Unknown);
                 one(st, v)
@@ -1003,14 +1192,19 @@ impl<'a> Engine<'a> {
                     .into_iter()
                     .map(|(s, v)| {
                         let v = match (&op, v) {
-                            (UnaryOp::LogicalNot, Sym::Bool(t)) => Sym::Bool(format!("(not {t})").into()),
-                            (UnaryOp::BitwiseNot, Sym::Int { w, signed, t }) => {
-                                Sym::Int { w, signed, t: format!("(bvnot {t})").into() }
+                            (UnaryOp::LogicalNot, Sym::Bool(t, n)) => Sym::Bool(format!("(not {t})").into(), int_not(&n)),
+                            (UnaryOp::BitwiseNot, Sym::Int { w, signed, t, n }) => {
+                                let f = self.int_uf(&format!("toy_not_{w}_{}", signed as u8), 1);
+                                Sym::Int { w, signed, t: format!("(bvnot {t})").into(), n: int_app(&f, &[&n], None) }
                             }
-                            // `wrapping_neg`: `-MIN` is `MIN`, as bvneg.
-                            (UnaryOp::Negate, Sym::Int { w, signed, t }) => {
-                                Sym::Int { w, signed, t: format!("(bvneg {t})").into() }
-                            }
+                            // `wrapping_neg`: `-MIN` is `MIN`, as bvneg;
+                            // over the integers only when it stays in range.
+                            (UnaryOp::Negate, Sym::Int { w, signed, t, n }) => Sym::Int {
+                                w,
+                                signed,
+                                t: format!("(bvneg {t})").into(),
+                                n: int_app("-", &[&n], Some(&|x: &str| in_range(w, signed, x))),
+                            },
                             (UnaryOp::Borrow | UnaryOp::BorrowMut, v) => v,
                             (UnaryOp::LogicalNot, _) => self.fresh_bool(),
                             _ => Sym::Unknown,
@@ -1055,11 +1249,18 @@ impl<'a> Engine<'a> {
                     Some(Expr::ExprList(v)) => v.clone(),
                     _ => vec![*args],
                 };
+                // VERIFY_PROOF_CONTROL §3: `__proof_bit_vector(c)` and its
+                // kin are `c`; they only say how an `assert` is asked.
+                if self.name_of(callee).starts_with(frontend::ast::PROOF_MODE_PREFIX) {
+                    if let [arg] = arg_list.as_slice() {
+                        return self.eval(st, arg);
+                    }
+                }
                 if self.name_of(callee).starts_with(frontend::ast::VERIFY_ANY_PREFIX) {
                     let ty = self.fn_returns.get(&callee).cloned().unwrap_or(TypeDecl::Unknown);
                     let v = self.fresh_for_type(&ty);
                     let mut st = st;
-                    if let Sym::Int { t, .. } | Sym::Bool(t) = &v {
+                    if let Sym::Int { t, .. } | Sym::Bool(t, _) = &v {
                         st.draws.push(Draw { term: t.clone(), ty, name: None });
                     }
                     return vec![(st, v)];
@@ -1142,7 +1343,7 @@ impl<'a> Engine<'a> {
                     .map(|(s, vals)| {
                         let elem = match vals.first() {
                             Some(Sym::Int { w, signed, .. }) => int_type(*w, *signed),
-                            Some(Sym::Bool(_)) => TypeDecl::Bool,
+                            Some(Sym::Bool(..)) => TypeDecl::Bool,
                             _ => TypeDecl::Unknown,
                         };
                         (s, Sym::Array { len, elem: Rc::new(elem) })
@@ -1213,9 +1414,7 @@ impl<'a> Engine<'a> {
                                 .eval(base, &g)
                                 .into_iter()
                                 .map(|(mut s, v)| {
-                                    if let Sym::Bool(t) = &v {
-                                        s.assume(t);
-                                    }
+                                    s.assume_bool(&v, true);
                                     s
                                 })
                                 .collect();
@@ -1237,6 +1436,19 @@ impl<'a> Engine<'a> {
             // Closures run elsewhere; floats, strings and the rest are
             // values the encoder does not follow.
             _ => one(st, Sym::Unknown),
+        }
+    }
+
+    /// How the `assert` with condition `cond` is to be asked: from the
+    /// `__proof_*` call `assert .. by MODE` wraps it in.
+    fn proof_mode(&self, cond: ExprRef) -> ProofMode {
+        match self.expr(&cond) {
+            Some(Expr::Call(f, _)) => match self.name_of(*f) {
+                frontend::ast::PROOF_BIT_VECTOR => ProofMode::BitVector,
+                frontend::ast::PROOF_NONLINEAR_ARITH => ProofMode::NonlinearArith,
+                _ => ProofMode::Default,
+            },
+            _ => ProofMode::Default,
         }
     }
 
@@ -1305,14 +1517,11 @@ impl<'a> Engine<'a> {
         }
         for clause in &f.requires {
             let results = self.eval_quiet(cs.clone(), clause);
-            match results.as_slice() {
-                [(_, Sym::Bool(t))] => {
-                    let t = t.to_string();
-                    self.obligate(&mut cs, site, GoalKind::CallRequires(f.name), format!("(not {t})"));
-                }
-                _ if self.collecting => self.push_obligation(&cs, site, GoalKind::CallRequires(f.name), None),
-                _ => {}
-            }
+            let v = match results.as_slice() {
+                [(_, v @ Sym::Bool(..))] => v.clone(),
+                _ => Sym::Unknown,
+            };
+            self.obligate_bool(&mut cs, site, GoalKind::CallRequires(f.name), &v);
         }
         let saved_returns = std::mem::take(&mut self.returns);
         let saved_frames = std::mem::take(&mut self.frames);
@@ -1352,18 +1561,21 @@ impl<'a> Engine<'a> {
             BuiltinFunction::Assert => {
                 let Some(cond) = args.first().copied() else { return vec![(st, Sym::Unknown)] };
                 let argument_check = self.argument_checks.contains(&site);
-                self.eval(st, &cond)
+                let saved_mode = self.mode;
+                self.mode = self.proof_mode(cond);
+                let out = self
+                    .eval(st, &cond)
                     .into_iter()
                     .map(|(mut s, v)| {
                         match &v {
-                            Sym::Bool(t) if argument_check => s.assume(t),
-                            Sym::Bool(t) => self.obligate(&mut s, site, GoalKind::Assert, format!("(not {t})")),
-                            _ if self.collecting => self.push_obligation(&s, site, GoalKind::Assert, None),
-                            _ => {}
+                            Sym::Bool(..) if argument_check => s.assume_bool(&v, true),
+                            _ => self.obligate_bool(&mut s, site, GoalKind::Assert, &v),
                         }
                         (s, Sym::Unknown)
                     })
-                    .collect()
+                    .collect();
+                self.mode = saved_mode;
+                out
             }
             BuiltinFunction::LoopInvariant => {
                 let Some(cond) = args.first().copied() else { return vec![(st, Sym::Unknown)] };
@@ -1371,12 +1583,8 @@ impl<'a> Engine<'a> {
                 self.eval(st, &cond)
                     .into_iter()
                     .map(|(mut s, v)| {
-                        match &v {
-                            Sym::Bool(t) => self.obligate(&mut s, site, kind, format!("(not {t})")),
-                            _ if self.collecting => self.push_obligation(&s, site, kind, None),
-                            _ => {}
-                        }
-                        (s, Sym::Bool(Rc::from("true")))
+                        self.obligate_bool(&mut s, site, kind, &v);
+                        (s, Sym::Bool(Rc::from("true"), Some(IntTerm::plain("true"))))
                     })
                     .collect()
             }
@@ -1436,7 +1644,7 @@ impl<'a> Engine<'a> {
         }
         let mut out = Vec::new();
         for (s, vals) in self.eval_seq(st, &[lo, hi]) {
-            let (Sym::Int { w, signed, t: lo_t }, Sym::Int { t: hi_t, .. }) = (&vals[0], &vals[1]) else {
+            let (Sym::Int { w, signed, t: lo_t, .. }, Sym::Int { t: hi_t, .. }) = (&vals[0], &vals[1]) else {
                 let v = self.fresh_bool();
                 out.push((s, v));
                 continue;
@@ -1446,13 +1654,13 @@ impl<'a> Engine<'a> {
             self.fresh += 1;
             let mut inner = s.clone();
             inner.scopes.push(HashMap::default());
-            inner.declare(var, Sym::Int { w, signed, t: Rc::from(bound.as_str()) });
+            inner.declare(var, Sym::Int { w, signed, t: Rc::from(bound.as_str()), n: None });
             let before = self.fresh;
             let results = self.eval_quiet(inner, &body);
             // A fresh value made inside the body would be one value for
             // every `i`; the quantifier cannot be read from it.
             let term = match results.as_slice() {
-                [(_, Sym::Bool(t))] if self.fresh == before => {
+                [(_, Sym::Bool(t, _))] if self.fresh == before => {
                     let (le, lt) = if signed { ("bvsle", "bvslt") } else { ("bvule", "bvult") };
                     let range = format!("(and ({le} {lo_t} {bound}) ({lt} {bound} {hi_t}))");
                     Some(if universal {
@@ -1463,8 +1671,9 @@ impl<'a> Engine<'a> {
                 }
                 _ => None,
             };
+            // No integer twin: the stage drops facts it cannot read.
             let v = match term {
-                Some(t) => Sym::Bool(t.into()),
+                Some(t) => bv_bool(t),
                 None => self.fresh_bool(),
             };
             out.push((s, v));
@@ -1480,10 +1689,8 @@ impl<'a> Engine<'a> {
         for (s, c) in self.eval(st, cond) {
             let mut taken = s.clone();
             let mut not_taken = s;
-            if let Sym::Bool(t) = &c {
-                taken.assume(t);
-                not_taken.assume(&format!("(not {t})"));
-            }
+            taken.assume_bool(&c, true);
+            not_taken.assume_bool(&c, false);
             out.extend(self.eval(taken, body));
             out.extend(self.eval_if(not_taken, rest, els));
         }
@@ -1498,19 +1705,22 @@ impl<'a> Engine<'a> {
                 self.bind_pattern(st, inner, value);
             }
             Pattern::Literal(e) => {
-                if let (Sym::Int { w, t, .. }, Some(v)) = (value, self.int_literal(e)) {
-                    st.assume(&format!("(= {t} {})", lit(v, *w)));
-                } else if let (Sym::Bool(t), Some(b)) = (value, self.bool_literal(e)) {
-                    st.assume(&if b { t.to_string() } else { format!("(not {t})") });
+                if let (Sym::Int { w, signed, t, n }, Some(v)) = (value, self.int_literal(e)) {
+                    let k = Some(IntTerm::plain(int_lit(int_value(v, *w, *signed))));
+                    st.assume2(&format!("(= {t} {})", lit(v, *w)), int_app("=", &[n, &k], None));
+                } else if let (Sym::Bool(..), Some(b)) = (value, self.bool_literal(e)) {
+                    st.assume_bool(value, b);
                 }
             }
             Pattern::Range(lo, hi) => {
-                if let (Sym::Int { w, signed, t }, Some(lo), Some(hi)) =
+                if let (Sym::Int { w, signed, t, n }, Some(lo), Some(hi)) =
                     (value, self.int_literal(lo), self.int_literal(hi))
                 {
                     let (le, lt) = if *signed { ("bvsle", "bvslt") } else { ("bvule", "bvult") };
-                    st.assume(&format!("({le} {} {t})", lit(lo, *w)));
-                    st.assume(&format!("({lt} {t} {})", lit(hi, *w)));
+                    let lo_n = Some(IntTerm::plain(int_lit(int_value(lo, *w, *signed))));
+                    let hi_n = Some(IntTerm::plain(int_lit(int_value(hi, *w, *signed))));
+                    st.assume2(&format!("({le} {} {t})", lit(lo, *w)), int_app("<=", &[&lo_n, n], None));
+                    st.assume2(&format!("({lt} {t} {})", lit(hi, *w)), int_app("<", &[n, &hi_n], None));
                 }
             }
             // Payload bindings are values the encoder does not track;
@@ -1566,25 +1776,30 @@ impl<'a> Engine<'a> {
     }
 
     fn index_guard(&mut self, st: &mut State, site: ExprRef, index: &Sym, len: u64) {
-        let Sym::Int { w, signed, t } = index else { return };
+        let Sym::Int { w, signed, t, n: ix } = index else { return };
         let (w, signed) = (*w, *signed);
         // A length the index type cannot even hold bounds nothing.
         if w < 64 && len >= (1u64 << (w - signed as u32)) {
             return;
         }
         let n = lit(len as i128, w);
-        let cond = if signed {
+        let len_n = Some(IntTerm::plain(len.to_string()));
+        let (cond, cond_int) = if signed {
             // Negative indices count from the end: legal is -len..len.
-            format!("(or (bvslt {t} {}) (bvsge {t} {n}))", lit(-(len as i128), w))
+            let neg = Some(IntTerm::plain(int_lit(-(len as i128))));
+            (
+                format!("(or (bvslt {t} {}) (bvsge {t} {n}))", lit(-(len as i128), w)),
+                int_app("or", &[&int_app("<", &[ix, &neg], None), &int_app(">=", &[ix, &len_n], None)], None),
+            )
         } else {
-            format!("(bvuge {t} {n})")
+            (format!("(bvuge {t} {n})"), int_app(">=", &[ix, &len_n], None))
         };
-        self.obligate(st, site, GoalKind::IndexOutOfBounds, cond);
+        self.obligate(st, site, GoalKind::IndexOutOfBounds, cond, cond_int);
     }
 
     fn cast(&mut self, v: Sym, ty: &TypeDecl) -> Sym {
         match (v, int_of(ty)) {
-            (Sym::Int { w, signed, t }, Some((tw, tsigned))) => {
+            (Sym::Int { w, signed, t, n }, Some((tw, tsigned))) => {
                 let t = if tw == w {
                     t.to_string()
                 } else if tw > w {
@@ -1593,9 +1808,20 @@ impl<'a> Engine<'a> {
                 } else {
                     format!("((_ extract {} 0) {t})", tw - 1)
                 };
-                Sym::Int { w: tw, signed: tsigned, t: t.into() }
+                // The integer keeps its value when it fits the target;
+                // otherwise the cast wraps (`u64 as i64`, `-1 as u8`).
+                let n = if tw == w && tsigned == signed {
+                    n
+                } else {
+                    n.map(|n| {
+                        let mut nowrap: Vec<Rc<str>> = n.nowrap.to_vec();
+                        nowrap.push(in_range(tw, tsigned, &n.term).into());
+                        IntTerm { term: n.term, nowrap: Rc::from(nowrap) }
+                    })
+                };
+                Sym::Int { w: tw, signed: tsigned, t: t.into(), n }
             }
-            (Sym::Bool(t), None) if matches!(ty, TypeDecl::Bool) => Sym::Bool(t),
+            (Sym::Bool(t, n), None) if matches!(ty, TypeDecl::Bool) => Sym::Bool(t, n),
             _ => self.fresh_for_type(ty),
         }
     }
@@ -1618,9 +1844,10 @@ impl<'a> Engine<'a> {
     /// read as one formula otherwise.
     fn eval_logical(&mut self, st: State, op: &Operator, l: ExprRef, r: ExprRef) -> Vec<(State, Sym)> {
         let and = matches!(op, Operator::LogicalAnd);
+        let word = if and { "and" } else { "or" };
         let mut out = Vec::new();
         for (s, lv) in self.eval(st, &l) {
-            let Sym::Bool(lt) = &lv else {
+            let Sym::Bool(lt, ln) = &lv else {
                 for (s2, _) in self.eval(s, &r) {
                     let v = self.fresh_bool();
                     out.push((s2, v));
@@ -1630,9 +1857,7 @@ impl<'a> Engine<'a> {
             if !self.collecting {
                 for (s2, rv) in self.eval(s, &r) {
                     let v = match rv {
-                        Sym::Bool(rt) => {
-                            Sym::Bool(format!("({} {lt} {rt})", if and { "and" } else { "or" }).into())
-                        }
+                        Sym::Bool(rt, rn) => Sym::Bool(format!("({word} {lt} {rt})").into(), int_app(word, &[ln, &rn], None)),
                         _ => self.fresh_bool(),
                     };
                     out.push((s2, v));
@@ -1641,14 +1866,15 @@ impl<'a> Engine<'a> {
             }
             // Short-circuit path: the left side decided.
             let mut short = s.clone();
-            short.assume(&if and { format!("(not {lt})") } else { lt.to_string() });
-            out.push((short, Sym::Bool(Rc::from(if and { "false" } else { "true" }))));
+            short.assume_bool(&lv, !and);
+            let decided = if and { "false" } else { "true" };
+            out.push((short, Sym::Bool(Rc::from(decided), Some(IntTerm::plain(decided)))));
             // Long path: the right side decides.
             let mut long = s;
-            long.assume(&if and { lt.to_string() } else { format!("(not {lt})") });
+            long.assume_bool(&lv, and);
             for (s2, rv) in self.eval(long, &r) {
                 let v = match rv {
-                    Sym::Bool(t) => Sym::Bool(t),
+                    Sym::Bool(..) => rv,
                     _ => self.fresh_bool(),
                 };
                 out.push((s2, v));
@@ -1661,27 +1887,47 @@ impl<'a> Engine<'a> {
         use Operator::*;
         let comparison = matches!(op, EQ | NE | LT | LE | GT | GE);
         match (a, b) {
-            (Sym::Int { w, signed, t: x }, Sym::Int { w: w2, t: y, .. }) if w == w2 => {
+            (Sym::Int { w, signed, t: x, n: xn }, Sym::Int { w: w2, t: y, n: yn, signed: s2 }) if w == w2 => {
                 let (w, signed) = (*w, *signed);
-                let int = |t: String| Sym::Int { w, signed, t: t.into() };
-                let cmp = |t: String| Sym::Bool(t.into());
+                // Operands read with different signs have no common
+                // integer reading; the stage leaves them out.
+                let (xn, yn) = if signed == *s2 { (xn.clone(), yn.clone()) } else { (None, None) };
+                let fits = move |r: &str| in_range(w, signed, r);
+                let int = |t: String, n: Option<IntTerm>| Sym::Int { w, signed, t: t.into(), n };
+                let cmp = |t: String, n: Option<IntTerm>| Sym::Bool(t.into(), n);
+                let tag = signed as u8;
                 match op {
-                    IAdd => int(format!("(bvadd {x} {y})")),
-                    IMul => int(format!("(bvmul {x} {y})")),
+                    IAdd => int(format!("(bvadd {x} {y})"), int_app("+", &[&xn, &yn], Some(&fits))),
+                    IMul => {
+                        // A product of two unknowns is nonlinear: an
+                        // uninterpreted function, read as `*` only for a
+                        // goal asked `by nonlinear_arith` (see `int_query`).
+                        let linear = [&xn, &yn].iter().any(|v| v.as_ref().is_some_and(|v| is_int_numeral(&v.term)));
+                        let f = if linear { "*".to_string() } else { self.int_uf(&format!("toy_mul_{w}_{tag}"), 2) };
+                        int(format!("(bvmul {x} {y})"), int_app(&f, &[&xn, &yn], Some(&fits)))
+                    }
                     ISub => {
                         if !signed {
-                            self.obligate(st, site, GoalKind::Underflow, format!("(bvult {x} {y})"));
+                            let under = int_app("<", &[&xn, &yn], None);
+                            self.obligate(st, site, GoalKind::Underflow, format!("(bvult {x} {y})"), under);
                         }
-                        int(format!("(bvsub {x} {y})"))
+                        int(format!("(bvsub {x} {y})"), int_app("-", &[&xn, &yn], Some(&fits)))
                     }
                     IDiv | IMod => {
-                        self.obligate(st, site, GoalKind::DivByZero, format!("(= {y} {})", lit(0, w)));
+                        let zero = Some(IntTerm::plain("0"));
+                        let by_zero = int_app("=", &[&yn, &zero], None);
+                        self.obligate(st, site, GoalKind::DivByZero, format!("(= {y} {})", lit(0, w)), by_zero);
                         if signed {
+                            let min = Some(IntTerm::plain(int_lit(-(1i128 << (w - 1)))));
+                            let minus_one = Some(IntTerm::plain("(- 1)"));
+                            let overflow =
+                                int_app("and", &[&int_app("=", &[&xn, &min], None), &int_app("=", &[&yn, &minus_one], None)], None);
                             self.obligate(
                                 st,
                                 site,
                                 GoalKind::DivOverflow,
                                 format!("(and (= {x} {}) (= {y} {}))", signed_min(w), lit(-1, w)),
+                                overflow,
                             );
                         }
                         let f = match (op, signed) {
@@ -1690,26 +1936,46 @@ impl<'a> Engine<'a> {
                             (_, false) => "bvurem",
                             (_, true) => "bvsrem",
                         };
-                        int(format!("({f} {x} {y})"))
+                        // Unsigned: SMT's `div` / `mod` agree with
+                        // truncation on non-negative operands. Signed
+                        // truncation is not SMT's (Euclidean) division.
+                        let g = match (op, signed) {
+                            (IDiv, false) => "div".to_string(),
+                            (_, false) => "mod".to_string(),
+                            (IDiv, true) => self.int_uf(&format!("toy_sdiv_{w}"), 2),
+                            (_, true) => self.int_uf(&format!("toy_srem_{w}"), 2),
+                        };
+                        int(format!("({f} {x} {y})"), int_app(&g, &[&xn, &yn], None))
                     }
-                    BitwiseAnd => int(format!("(bvand {x} {y})")),
-                    BitwiseOr => int(format!("(bvor {x} {y})")),
-                    BitwiseXor => int(format!("(bvxor {x} {y})")),
+                    BitwiseAnd | BitwiseOr | BitwiseXor => {
+                        let (f, name) = match op {
+                            BitwiseAnd => ("bvand", "and"),
+                            BitwiseOr => ("bvor", "or"),
+                            _ => ("bvxor", "xor"),
+                        };
+                        let g = self.int_uf(&format!("toy_{name}_{w}_{tag}"), 2);
+                        int(format!("({f} {x} {y})"), int_app(&g, &[&xn, &yn], None))
+                    }
                     // Wrapping shifts by an amount mod the width; not
                     // modelled.
                     LeftShift | RightShift => self.fresh_int(w, signed),
-                    EQ => cmp(format!("(= {x} {y})")),
-                    NE => cmp(format!("(not (= {x} {y}))")),
-                    LT => cmp(format!("({} {x} {y})", if signed { "bvslt" } else { "bvult" })),
-                    LE => cmp(format!("({} {x} {y})", if signed { "bvsle" } else { "bvule" })),
-                    GT => cmp(format!("({} {x} {y})", if signed { "bvsgt" } else { "bvugt" })),
-                    GE => cmp(format!("({} {x} {y})", if signed { "bvsge" } else { "bvuge" })),
+                    EQ => cmp(format!("(= {x} {y})"), int_app("=", &[&xn, &yn], None)),
+                    NE => cmp(format!("(not (= {x} {y}))"), int_not(&int_app("=", &[&xn, &yn], None))),
+                    LT => cmp(format!("({} {x} {y})", if signed { "bvslt" } else { "bvult" }), int_app("<", &[&xn, &yn], None)),
+                    LE => cmp(format!("({} {x} {y})", if signed { "bvsle" } else { "bvule" }), int_app("<=", &[&xn, &yn], None)),
+                    GT => cmp(format!("({} {x} {y})", if signed { "bvsgt" } else { "bvugt" }), int_app(">", &[&xn, &yn], None)),
+                    GE => cmp(format!("({} {x} {y})", if signed { "bvsge" } else { "bvuge" }), int_app(">=", &[&xn, &yn], None)),
                     LogicalAnd | LogicalOr => self.fresh_bool(),
                 }
             }
-            (Sym::Bool(x), Sym::Bool(y)) if matches!(op, EQ | NE) => {
+            (Sym::Bool(x, xn), Sym::Bool(y, yn)) if matches!(op, EQ | NE) => {
                 let eq = format!("(= {x} {y})");
-                Sym::Bool(if matches!(op, EQ) { eq } else { format!("(not {eq})") }.into())
+                let eq_n = int_app("=", &[xn, yn], None);
+                if matches!(op, EQ) {
+                    Sym::Bool(eq.into(), eq_n)
+                } else {
+                    Sym::Bool(format!("(not {eq})").into(), int_not(&eq_n))
+                }
             }
             _ if comparison => self.fresh_bool(),
             // One side unknown: the result has the known side's type,
@@ -1743,6 +2009,10 @@ impl<'a> Engine<'a> {
         let mut refuted: HashSet<(ExprRef, GoalKind)> = HashSet::default();
         let mut short: HashMap<(ExprRef, GoalKind), &'static str> = HashMap::default();
         let mut order: Vec<(ExprRef, GoalKind)> = Vec::new();
+        // Per goal: how it was asked, and the stages that proved its paths.
+        let mut modes: HashMap<(ExprRef, GoalKind), ProofMode> = HashMap::default();
+        let mut stages: HashMap<(ExprRef, GoalKind), Vec<&'static str>> = HashMap::default();
+        let int_stage = std::env::var("TOY_VERIFY_INT_STAGE").map(|v| v != "0").unwrap_or(true);
         let function_rc = self
             .program
             .function
@@ -1760,6 +2030,9 @@ impl<'a> Engine<'a> {
             if !order.contains(&key) {
                 order.push(key);
             }
+            if ob.mode != ProofMode::Default {
+                modes.insert(key, ob.mode);
+            }
             if refuted.contains(&key) {
                 continue;
             }
@@ -1767,9 +2040,20 @@ impl<'a> Engine<'a> {
                 short.entry(key).or_insert("the condition could not be encoded");
                 continue;
             };
+            // VERIFY_PROOF_CONTROL §2: over the integers first. Only an
+            // `unsat` counts; anything else leaves no trace and falls
+            // through to the bit-vector query, which alone builds
+            // counterexamples.
+            if int_stage && ob.mode != ProofMode::BitVector {
+                if let Some(stage) = self.int_query(solver, ob)? {
+                    proved += 1;
+                    stages.entry(key).or_default().push(stage);
+                    continue;
+                }
+            }
             solver.push()?;
             for c in &ob.pc {
-                solver.send(&format!("(assert {c})"))?;
+                solver.send(&format!("(assert {})", c.bv))?;
             }
             solver.send(&format!("(assert {cond})"))?;
             for attempt in 0..MODELS_PER_GOAL {
@@ -1777,6 +2061,7 @@ impl<'a> Engine<'a> {
                     SatResult::Unsat => {
                         if attempt == 0 {
                             proved += 1;
+                            stages.entry(key).or_default().push("bit_vector");
                         }
                         break;
                     }
@@ -1859,10 +2144,26 @@ impl<'a> Engine<'a> {
                 } else {
                     GoalStatus::Proved
                 };
+                // The stage that proved the goal: the bit-vector one if
+                // any path needed it.
+                let proved_by = match status {
+                    GoalStatus::Proved => stages.get(&key).map(|v| {
+                        if v.contains(&"bit_vector") {
+                            "bit_vector"
+                        } else if v.contains(&"nonlinear_arith") {
+                            "nonlinear_arith"
+                        } else {
+                            "int"
+                        }
+                    }),
+                    _ => None,
+                };
                 Goal {
                     kind: key.1,
                     site: self.program.location_pool.get_expr_location(&key.0).copied(),
                     status,
+                    mode: modes.get(&key).copied().unwrap_or(ProofMode::Default),
+                    proved_by,
                 }
             })
             .collect();
@@ -1877,6 +2178,71 @@ impl<'a> Engine<'a> {
             },
             findings,
         })
+    }
+
+    /// VERIFY_PROOF_CONTROL §2.3: whether `ob` holds on every input,
+    /// asked over the integers. The facts nest in program order -- a
+    /// fact is assumed, its no-wrap conditions are claimed -- so the
+    /// query is valid only when no operation on the path wraps and the
+    /// goal holds:
+    ///
+    ///   W(f1) ∧ (P(f1) ⇒ (W(f2) ∧ (P(f2) ⇒ ... (W(g) ∧ ¬g))))
+    ///
+    /// `Some(stage)` when the negation is unsat.
+    fn int_query(&self, solver: &mut Solver, ob: &Obligation) -> Result<Option<&'static str>, String> {
+        let Some(g) = &ob.cond_int else { return Ok(None) };
+        let conj = |w: &[Rc<str>], inner: String| -> String {
+            if w.is_empty() { inner } else { format!("(and {} {inner})", w.join(" ")) }
+        };
+        let mut acc = conj(&g.nowrap, format!("(not {})", g.term));
+        for f in ob.pc.iter().rev() {
+            let Some(n) = &f.int else { continue };
+            acc = conj(&n.nowrap, format!("(=> {} {acc})", n.term));
+        }
+        let nonlinear = ob.mode == ProofMode::NonlinearArith;
+        if nonlinear {
+            // Products are real multiplication for this goal.
+            for name in &self.ufs {
+                if name.starts_with("toy_mul_") {
+                    acc = acc.replace(&format!("({name} "), "(* ");
+                }
+            }
+        }
+        let query = format!("(assert (not {acc}))");
+        // Only the integer constants and functions the query names: a
+        // function's exploration declares tens of thousands.
+        let mut used: Vec<&String> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::default();
+        for token in query.split(|c: char| c == '(' || c == ')' || c.is_whitespace()) {
+            if let Some(d) = self.int_decls.get(token) {
+                if seen.insert(token) {
+                    used.push(d);
+                }
+            }
+        }
+        solver.push()?;
+        for d in &used {
+            solver.send(d)?;
+        }
+        solver.send(&query)?;
+        let answer = solver.check_sat()?;
+        solver.pop()?;
+        let stage = if nonlinear { "nonlinear_arith" } else { "int" };
+        match answer {
+            SatResult::Unsat => Ok(Some(stage)),
+            // Inside `push`, z3 skips preprocessing that a fresh process
+            // runs; a nonlinear goal gets one more try there.
+            SatResult::Unknown if nonlinear => {
+                let Some(path) = solver::locate() else { return Ok(None) };
+                let mut one = Solver::spawn(&path, solver::DEFAULT_RLIMIT)?;
+                for d in self.decls.iter().chain(used.iter().copied()) {
+                    one.send(d)?;
+                }
+                one.send(&query)?;
+                Ok((one.check_sat()? == SatResult::Unsat).then_some(stage))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn args_from_model(&self, function: &Function, model: &[(String, String)]) -> Option<Vec<Value>> {
@@ -2088,13 +2454,20 @@ impl VerifyReport {
                                 GoalStatus::Refuted => ("refuted", None),
                                 GoalStatus::Unproved(r) => ("unproved", Some(r)),
                             };
-                            serde_json::json!({
+                            let mut doc = serde_json::json!({
                                 "kind": g.kind.slug(),
                                 "goal": g.kind.name(),
                                 "at": g.site.as_ref().map(|l| place(program, l)),
                                 "status": status,
                                 "reason": reason,
-                            })
+                            });
+                            if let Some(by) = g.proved_by {
+                                doc["proved_by"] = serde_json::json!(by);
+                            }
+                            if let Some(mode) = g.mode.slug() {
+                                doc["mode"] = serde_json::json!(mode);
+                            }
+                            doc
                         })
                         .collect();
                     serde_json::json!({

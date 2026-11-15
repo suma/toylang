@@ -94,3 +94,4 @@ mod struct_sugar;
 mod next_item_alias;
 mod iter_terminal;
 mod ord_cmp;
+mod array_elem_alias;

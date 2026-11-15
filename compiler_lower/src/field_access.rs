@@ -35,6 +35,15 @@ enum AccessStep {
     TupleIdx(usize),
 }
 
+/// An array element a `&mut self` method runs on, to store back.
+pub(super) struct ElementReceiver {
+    info: ArrayElementLeaf,
+    storage: super::bindings::ArrayStorage,
+    const_i: Option<usize>,
+    idx_local: Option<crate::ir::LocalId>,
+    leaves: Vec<(crate::ir::LocalId, Type)>,
+}
+
 /// A field / tuple chain rooted at an array element, resolved to the
 /// single leaf scalar it names: `ps[i].x`, `ps[i].pos.y`,
 /// `ts[i].0.x`. `leaf` is the leaf's index within one element in
@@ -959,6 +968,70 @@ impl<'a> FunctionLower<'a> {
             self.emit(InstKind::StoreLocal { dst: local, src: v }, None);
         }
         Ok(Some(scratch))
+    }
+
+    /// ARRAY-ELEM-ALIAS: `obj` is an array element (`ps[i]`) a
+    /// `&mut self` method is called on. Loads the element into scratch
+    /// (registered as the call's materialised root) and returns what
+    /// [`Self::store_element_receiver_back`] needs to write it back.
+    /// The index is evaluated once, here, and kept in a local.
+    pub(super) fn element_receiver_for_mut_method(
+        &mut self,
+        obj: &ExprRef,
+        method: DefaultSymbol,
+    ) -> Result<Option<ElementReceiver>, String> {
+        if self.materialised_roots.contains_key(obj) {
+            return Ok(None);
+        }
+        let Some(info) = self.resolve_array_element_place(obj)? else {
+            return Ok(None);
+        };
+        let target_sym = match info.leaf_ty {
+            Type::Struct(id) => self.module.struct_def(id).base_name,
+            Type::Enum(id) => self.module.enum_def(id).base_name,
+            _ => return Ok(None),
+        };
+        let self_is_mut = super::method_registry::lookup_method_template(self.method_registry, target_sym, method, &[])
+            .is_some_and(|m| m.self_is_mut && m.has_self_param);
+        if !self_is_mut {
+            return Ok(None);
+        }
+        let Some(Binding::Array { length, storage, .. }) = self.bindings.get(&info.arr_sym).cloned() else {
+            return Ok(None);
+        };
+        let (scratch, leaves) = self.allocate_place_scratch(info.leaf_ty)?;
+        let (idx_v, const_i) = self.lower_array_element_index(&info, length)?;
+        let idx_local = match const_i {
+            Some(_) => None,
+            None => {
+                let local = self.module.function_mut(self.func_id).add_local(Type::U64);
+                self.emit(InstKind::StoreLocal { dst: local, src: idx_v }, None);
+                Some(local)
+            }
+        };
+        for (k, (local, ty)) in leaves.iter().enumerate() {
+            let leaf = ArrayElementLeaf { leaf: info.leaf + k, leaf_ty: *ty, ..info };
+            let (slot, index) = self.array_leaf_slot(&leaf, &storage, idx_v, const_i);
+            let v = self.emit(InstKind::ArrayLoad { slot, index, elem_ty: *ty }, Some(*ty)).expect("ArrayLoad returns");
+            self.emit(InstKind::StoreLocal { dst: *local, src: v }, None);
+        }
+        self.materialised_roots.insert(*obj, scratch);
+        Ok(Some(ElementReceiver { info, storage, const_i, idx_local, leaves }))
+    }
+
+    /// Store the scratch an element receiver ran on back into the element.
+    pub(super) fn store_element_receiver_back(&mut self, e: ElementReceiver) {
+        let idx_v = match (e.const_i, e.idx_local) {
+            (Some(i), _) => self.emit_u64(i as u64),
+            (None, Some(local)) => self.emit(InstKind::LoadLocal(local), Some(Type::U64)).expect("LoadLocal returns a value"),
+            (None, None) => return,
+        };
+        for (k, (local, ty)) in e.leaves.into_iter().enumerate() {
+            let leaf = ArrayElementLeaf { leaf: e.info.leaf + k, leaf_ty: ty, ..e.info };
+            let v = self.emit(InstKind::LoadLocal(local), Some(ty)).expect("LoadLocal returns a value");
+            let (slot, index) = self.array_leaf_slot(&leaf, &e.storage, idx_v, e.const_i);
+            self.emit(InstKind::ArrayStore { slot, index, value: v, elem_ty: ty }, None);
+        }
     }
 
     /// Fresh storage for a compound of type `ty`, and its leaves in the

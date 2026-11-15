@@ -855,9 +855,17 @@ impl<'a> FunctionLower<'a> {
         method: DefaultSymbol,
         args: &Vec<ExprRef>,
     ) -> Result<Option<ValueId>, String> {
+        // ARRAY-ELEM-ALIAS: `ps[i].bump()` runs on a copy of the element;
+        // a `&mut self` method's writes are stored back into it.
+        let element = self.element_receiver_for_mut_method(obj, method)?;
         let root = self.materialise_chain_root(obj)?;
         let out = self.lower_method_call_inner(obj, method, args);
         self.forget_chain_root(root);
+        if let Some(element) = element
+            && out.is_ok()
+        {
+            self.store_element_receiver_back(element);
+        }
         out
     }
 

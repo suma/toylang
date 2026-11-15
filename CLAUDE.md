@@ -42,6 +42,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 | 解放済みメモリの毒化・再利用検査モード (H0〜H5 landing) | [`design-docs/HEAP_CHECK.md`](design-docs/HEAP_CHECK.md) |
 | RUNTIME-TRAP guard をどう消しているか | [`design-docs/GUARD_ELISION.md`](design-docs/GUARD_ELISION.md) |
 | SMT ソルバの活用 (`toy verify`、量化子・ループ不変条件・`verify` ブロックは landing。型の不変条件等は選択肢) | [`design-docs/SMT.md`](design-docs/SMT.md) |
+| `toy verify` に Verus の手法を入れる (整数の段・`assert .. by`・契約で区切る) | [`design-docs/VERIFY_PROOF_CONTROL.md`](design-docs/VERIFY_PROOF_CONTROL.md) |
 | 生成バイナリが太る理由 (`&mut self` の ABI) | [`design-docs/CODE_SIZE.md`](design-docs/CODE_SIZE.md) |
 | 配列 / Vec の layout (AoS / SoA) の設計 (Phase 0・2 landing 済み) | [`design-docs/DATA_ORIENTED.md`](design-docs/DATA_ORIENTED.md) |
 | Dict の hash 化 / `Set` / Deque / PQ / `Vec` 拡張の設計 (未実装) | [`design-docs/COLLECTIONS.md`](design-docs/COLLECTIONS.md) |

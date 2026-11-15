@@ -276,6 +276,12 @@
 
 ## 未実装 📋
 
+### 検証 (`toy verify`)
+
+- **VERIFY-PROOF-CONTROL** — Verus の手法 4 つ: 整数の段 (巻かないと言えたときだけ整数で聞く)、
+  `assert(c, m) by bit_vector` / `by nonlinear_arith`、`assert(c, m) by { P }`、証明された `ensures` で
+  呼び出しを区切る (`--inline` で展開)。[`VERIFY_PROOF_CONTROL.md`](VERIFY_PROOF_CONTROL.md)
+
 ### 型・所有権 (NEW-TYPE-SYSTEM)
 
 - **NEXT-ITEM-ALIAS の残り: 自前のイテレータの `next` が作った所有値は漏れる** —

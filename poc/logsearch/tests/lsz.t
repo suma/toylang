@@ -85,7 +85,9 @@ fn span_of(w: &ByteWriter) -> Span<u8> {
 }
 
 # `w` の [from, from + len) を圧縮する。
-fn compress(w: &ByteWriter, from: u64, len: u64) -> ByteWriter {
+fn compress(w: &ByteWriter, from: u64, len: u64) -> ByteWriter
+    requires from + len <= w.len()
+{
     var out = ByteWriter::with_capacity(len + len / 2u64 + 64u64)
     var z = Lsz::new()
     val src = span_of(w)
@@ -96,7 +98,9 @@ fn compress(w: &ByteWriter, from: u64, len: u64) -> ByteWriter {
 
 # `c` を `raw_len` バイトへ展開できれば、それが `w` の
 # [from, from + raw_len) と一致するか。展開に失敗したら false。
-unsafe fn expands_to(c: &ByteWriter, w: &ByteWriter, from: u64, raw_len: u64) -> bool {
+unsafe fn expands_to(c: &ByteWriter, w: &ByteWriter, from: u64, raw_len: u64) -> bool
+    requires from + raw_len <= w.len()
+{
     var out = ByteWriter::with_capacity(raw_len + 16u64)
     var ok = true
     if c.len() == 0u64 {

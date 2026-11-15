@@ -1779,7 +1779,9 @@ pub fn streams_of(sec: Span<u8>, sec_len: u64) -> StreamRows {
 
 # The bytes of a span as a `String`. (`query::text_of` does the same
 # thing, but `archive` is below `query` in the dependency order.)
-fn query_text_of(w: Span<u8>, at: u64, len: u64) -> String {
+fn query_text_of(w: Span<u8>, at: u64, len: u64) -> String
+    requires at <= w.len() && len <= w.len() - at
+{
     var out = String::with_capacity(len)
     var i: u64 = 0u64
     while i < len {

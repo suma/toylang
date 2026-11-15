@@ -320,7 +320,9 @@ fn matches(q: &Query, arena: Span<u8>, line_at: u64, line_len: u64,
 #
 # Allocates, once per *hit* -- bounded by `limit` in the normal case
 # and by `MAX_HITS` in the worst.
-pub fn text_of(arena: Span<u8>, at: u64, len: u64) -> String {
+pub fn text_of(arena: Span<u8>, at: u64, len: u64) -> String
+    requires at <= arena.len() && len <= arena.len() - at
+{
     var out = String::with_capacity(len)
     var i: u64 = 0u64
     while i < len {
@@ -1073,8 +1075,17 @@ pub fn tally(segs: &Vec<String>, prefix: str, keys_only: bool,
     out
 }
 
+# `slots` is an open-addressing table over `hashes`: a cell is 0 or one
+# more than a position in `hashes`, and `out.counts` runs parallel to
+# `hashes`. The contract says so, which is what the probe loop's reads
+# (`hashes.get(pos)` / `out.counts.get(pos)`) rest on.
 fn fold(hits: &TermHits, traw: Span<u8>, slots: &mut Vec<u64>,
-        hashes: &mut Vec<u64>, out: &mut FieldTally) {
+        hashes: &mut Vec<u64>, out: &mut FieldTally)
+    requires hashes.size() == out.counts.size()
+    requires forall j in 0u64..slots.size() { slots.get(j) <= hashes.size() }
+    ensures hashes.size() == out.counts.size()
+    ensures forall j in 0u64..slots.size() { slots.get(j) <= hashes.size() }
+{
     val mask = slots.size() - 1u64
     var h: u64 = 0u64
     while h < hits.names.size() {

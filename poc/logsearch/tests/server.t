@@ -427,7 +427,7 @@ test "a batch of lines is taken, and the sequence runs on" {
     var ms = MountSet::new()
     var gens: Vec<u64> = Vec::new()
     var w = ArchiveWriter::new()
-    assert(writable("build/server-ingest-batch", &st, &mut ms, &mut gens),
+    assert(writable("build/server-ingest-batch", &mut st, &mut ms, &mut gens),
            "the mount should be writable")
 
     val body = String::from_str("2020-01-01T00:00:00Z first\n2020-01-01T00:00:02Z second\n")
@@ -467,7 +467,7 @@ test "a line with no time of its own takes the time it arrived" {
     var ms = MountSet::new()
     var gens: Vec<u64> = Vec::new()
     var w = ArchiveWriter::new()
-    assert(writable("build/server-ingest-time", &st, &mut ms, &mut gens),
+    assert(writable("build/server-ingest-time", &mut st, &mut ms, &mut gens),
            "the mount should be writable")
 
     val body = String::from_str("2020-01-01T00:00:00Z dated\nlevel=info undated\n")
@@ -490,7 +490,7 @@ test "a line that cannot be taken does not take the batch with it" {
     var ms = MountSet::new()
     var gens: Vec<u64> = Vec::new()
     var w = ArchiveWriter::new()
-    assert(writable("build/server-ingest-partial", &st, &mut ms, &mut gens),
+    assert(writable("build/server-ingest-partial", &mut st, &mut ms, &mut gens),
            "the mount should be writable")
 
     var body = String::new()
@@ -523,7 +523,7 @@ test "a blank line is neither taken nor rejected" {
     var ms = MountSet::new()
     var gens: Vec<u64> = Vec::new()
     var w = ArchiveWriter::new()
-    assert(writable("build/server-ingest-blank", &st, &mut ms, &mut gens),
+    assert(writable("build/server-ingest-blank", &mut st, &mut ms, &mut gens),
            "the mount should be writable")
 
     val body = String::from_str("2020-01-01T00:00:00Z one\n\n\n2020-01-01T00:00:01Z two\n")
@@ -565,7 +565,7 @@ test "flush writes what is held and reports it" {
     var gens: Vec<u64> = Vec::new()
     var w = ArchiveWriter::new()
     val dir = "build/server-ingest-flush"
-    assert(writable(dir, &st, &mut ms, &mut gens), "the mount should be writable")
+    assert(writable(dir, &mut st, &mut ms, &mut gens), "the mount should be writable")
 
     val body = String::from_str("2020-01-01T00:00:00Z one\n2020-01-01T00:00:01Z two\n")
     val raw = ingest_request(&body)
@@ -610,7 +610,7 @@ test "the labels a record was ingested with become terms" {
     var w = ArchiveWriter::new()
     val dir = "build/server-labels"
     wipe_mount(dir)
-    assert(writable(dir, &st, &mut ms, &mut gens), "the mount should be writable")
+    assert(writable(dir, &mut st, &mut ms, &mut gens), "the mount should be writable")
 
     val body = String::from_str("2020-01-01T00:00:00Z host=web01 app=api level=error one\n2020-01-01T00:00:01Z host=web01 app=api level=info two\n")
     val raw = ingest_request(&body)
@@ -661,7 +661,7 @@ test "the streams endpoint answers with label sets and their counts" {
     var w = ArchiveWriter::new()
     val dir = "build/server-streams"
     wipe_mount(dir)
-    assert(writable(dir, &st, &mut ms, &mut gens), "the mount should be writable")
+    assert(writable(dir, &mut st, &mut ms, &mut gens), "the mount should be writable")
 
     # 2 つのラベル集合: {app:api, level:error} が 2 件、
     # {app:api, level:info} が 1 件。

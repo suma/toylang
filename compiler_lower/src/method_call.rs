@@ -216,6 +216,27 @@ impl<'a> FunctionLower<'a> {
         }
     }
 
+    /// A method's return type after substitution. A returned `&T` of a
+    /// scalar is the value (see `templates::lower_return_type`); the
+    /// parameter rule would make it an address, which is not what the
+    /// body returns nor what the call site expects (`peek_method_return_type`
+    /// erases the reference) -- `Vec<u8>::borrow` failed cranelift's
+    /// verifier with an `i8` body under an `i64` signature.
+    pub(super) fn lower_method_return_type(
+        &mut self,
+        ty: &TypeDecl,
+        subst: &HashMap<DefaultSymbol, Type>,
+        self_type: Type,
+    ) -> Option<Type> {
+        if let TypeDecl::Ref { inner, .. } = ty
+            && let Some(pointee) = self.lower_method_param_type(inner, subst, self_type)
+            && super::templates::is_scalar_pointee(pointee)
+        {
+            return Some(pointee);
+        }
+        self.lower_method_param_type(ty, subst, self_type)
+    }
+
     /// Materialise (or fetch) the FuncId for a generic-method
     /// instance. Handles two flavours uniformly: impl-level generic
     /// params (covered by the receiver's `struct_def.type_args`,
@@ -371,7 +392,7 @@ impl<'a> FunctionLower<'a> {
         }
         let ret = match &template.return_type {
             Some(ty) => self
-                .lower_method_param_type(ty, &subst, self_type)
+                .lower_method_return_type(ty, &subst, self_type)
                 .ok_or_else(|| {
                     format!(
                         "compiler MVP cannot lower generic method return type `{}` after subst",
@@ -2047,7 +2068,7 @@ impl<'a> FunctionLower<'a> {
             })?;
             ir_param_tys.push(lowered);
         }
-        let ir_ret_ty = super::templates::lower_param_or_return_type(
+        let ir_ret_ty = super::templates::lower_return_type(
             &method_ret_decl,
             self.struct_defs,
             self.enum_defs,

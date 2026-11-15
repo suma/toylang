@@ -1416,3 +1416,34 @@ fn a_default_body_calls_through_the_traits_parameter() {
     "#;
     assert_consistent(src, "traits_default_body_t_path");
 }
+
+// SCALAR-REF-RETURN: a returned `&T` of a scalar is the value.
+//
+// `Vec<T>::borrow` returns `&T`. Its instance signature followed the
+// parameter rule (a scalar reference is an address, `u64`) while its
+// body returned the element, so `Vec<u8>::borrow` -- and `clone`, which
+// borrows each element -- failed cranelift's verifier (`i8` body, `i64`
+// signature) and the JIT and AOT lanes could not run a `Vec<u8>` clone
+// at all. `u64` elements matched by accident. Found by `toy verify`'s
+// sequence tests (SMT §15).
+#[test]
+fn a_returned_scalar_reference_is_the_value() {
+    let src = r#"
+        fn first(v: &Vec<u8>) -> &u8 { v.borrow(0u64) }
+        fn peek(r: &u8) -> u8 { r.clone() }
+        fn main() -> u64 {
+            var v: Vec<u8> = Vec::new()
+            v.push(7u8)
+            v.push(9u8)
+            println(peek(first(&v)))
+            val r: &u8 = v.borrow(1u64)
+            println(r.clone())
+            var n: Vec<i16> = Vec::new()
+            n.push(-3i16)
+            println(n.clone().get(0u64))
+            println(v.clone().get(1u64))
+            0u64
+        }
+    "#;
+    assert_stdout_consistent(src, "scalar_ref_return");
+}

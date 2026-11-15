@@ -124,8 +124,12 @@ pub fn bind_owning_temporaries(
     // Pool order, so the nodes the rewrite adds come out the same on
     // every run.
     sites.sort_by_key(|(access, ..)| access.0);
-    let name = interner.get_or_intern(TEMP_NAME);
-    for (access, holder, root, root_ty) in sites {
+    // One name per site. They were all `__temp`, each in its own block,
+    // which is correct scoping -- but the compiled lanes type a name
+    // once per function, so the second `v.clone().get(0u64)` was printed
+    // with the first one's element type (`i16` through the `u8` printer).
+    for (n, (access, holder, root, root_ty)) in sites.into_iter().enumerate() {
+        let name = interner.get_or_intern(format!("{TEMP_NAME}_read_{n}"));
         let root_at = program.location_pool.get_expr_location(&root).copied();
         let ident = add_expr(program, Expr::Identifier(name), root_at);
         // The step that reads the root now reads the binding instead.

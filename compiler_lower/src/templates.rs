@@ -945,6 +945,28 @@ pub(super) fn lower_param_type(
     lower_param_or_return_type(ty, struct_defs, enum_defs, module, interner)
 }
 
+/// A return type's IR type. A returned `&T` of a scalar is the **value**,
+/// not an address: what produces one (`Vec::borrow`, `Ptr::borrow`) reads
+/// the element, and what receives one binds it with `lower_scalar`, which
+/// erases the reference too. Lowering it as an address (the parameter
+/// rule) gave `Vec<u8>::borrow` an `i64` signature around an `i8` body,
+/// which only `u64` elements got away with.
+pub(super) fn lower_return_type(
+    ty: &TypeDecl,
+    struct_defs: &StructDefs,
+    enum_defs: &EnumDefs,
+    module: &mut Module,
+    interner: &DefaultStringInterner,
+) -> Option<Type> {
+    if let TypeDecl::Ref { inner, .. } = ty
+        && let Some(scalar) = lower_scalar(inner)
+        && is_scalar_pointee(scalar)
+    {
+        return Some(scalar);
+    }
+    lower_param_or_return_type(ty, struct_defs, enum_defs, module, interner)
+}
+
 /// CONST-ARRAY: the element type and length of a borrowed fixed-size
 /// array of scalars (`&[u32; 64]`'s pointee), the shape that crosses a
 /// call as one address.

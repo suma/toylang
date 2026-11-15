@@ -621,7 +621,7 @@ fn declare_plain_functions(
             params.push(lowered);
         }
         let ret = match &func.return_type {
-            Some(ty) => lower_param_or_return_type(ty, struct_defs, enum_defs, module, interner).ok_or_else(
+            Some(ty) => crate::templates::lower_return_type(ty, struct_defs, enum_defs, module, interner).ok_or_else(
                 || {
                     unlowerable_type_message(|| {
                         format!(
@@ -1106,7 +1106,7 @@ fn declare_methods(
                                 .return_type
                                 .clone()
                                 .unwrap_or(TypeDecl::Unit);
-                            let ret_ty = match lower_param_or_return_type(
+                            let ret_ty = match crate::templates::lower_return_type(
                                 &ret_decl,
                                 struct_defs,
                                 enum_defs,

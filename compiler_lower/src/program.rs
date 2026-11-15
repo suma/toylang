@@ -24,7 +24,7 @@
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::rc::Rc;
 
-use frontend::ast::{ExprRef, File, Stmt, StmtType};
+use frontend::ast::{ExprRef, File, Stmt, StmtRef, StmtType};
 use frontend::type_decl::TypeDecl;
 use string_interner::{DefaultStringInterner, DefaultSymbol};
 
@@ -1037,12 +1037,20 @@ fn declare_methods(
     // entry. Generic-typed impl methods are skipped (MVP-A only
     // covers monomorphic impls); a generic-trait dispatch would
     // need a per-instantiation vtable, deferred to a later phase.
+    // Each trait's declaration by name, read once: looking it up by
+    // scanning every statement for each impl block was a fifth of a
+    // small program's lowering (the stdlib has hundreds of impls).
+    let mut trait_decls: HashMap<DefaultSymbol, StmtRef> = HashMap::default();
     for stmt_ref in program.statement.refs_of(StmtType::TraitDecl) {
         if let Some(frontend::ast::Stmt::TraitDecl { name, methods, .. }) = program.statement.get_ref(&stmt_ref) {
             let order: Vec<DefaultSymbol> = methods.iter().map(|m| m.name).collect();
             module.trait_method_order.insert(*name, order);
+            trait_decls.entry(*name).or_insert(stmt_ref);
         }
     }
+    // The trait's method signatures, lowered once per trait.
+    type TraitSigs = HashMap<DefaultSymbol, (Vec<Type>, Type, bool)>;
+    let mut trait_sigs_of: HashMap<DefaultSymbol, TraitSigs> = HashMap::default();
     for stmt_ref in program.statement.refs_of(StmtType::ImplBlock) {
         let stmt = match program.statement.get_ref(&stmt_ref) {
             Some(s) => s,
@@ -1069,12 +1077,13 @@ fn declare_methods(
         // A5-P2-MVP-C: also snapshot `self_is_mut` per method so the
         // thunk can route through `CallWithSelfWriteback` when the
         // impl has trailing writeback returns.
-        let trait_method_sigs: HashMap<DefaultSymbol, (Vec<Type>, Type, bool)> = {
-            let mut sigs: HashMap<DefaultSymbol, (Vec<Type>, Type, bool)> = HashMap::default();
-            for sref in program.statement.refs_of(StmtType::TraitDecl) {
-                if let Some(frontend::ast::Stmt::TraitDecl { name, methods, .. }) =
-                    program.statement.get_ref(&sref)
-                    && name == trait_sym {
+        let trait_method_sigs: TraitSigs = if let Some(known) = trait_sigs_of.get(trait_sym) {
+            known.clone()
+        } else {
+            let mut sigs: TraitSigs = HashMap::default();
+            if let Some(sref) = trait_decls.get(trait_sym).copied()
+                && let Some(frontend::ast::Stmt::TraitDecl { methods, .. }) =
+                    program.statement.get_ref(&sref) {
                         for sig in methods {
                             let mut user_param_tys: Vec<Type> = Vec::new();
                             let mut user_resolved = true;
@@ -1118,9 +1127,8 @@ fn declare_methods(
                             };
                             sigs.insert(sig.name, (user_param_tys, ret_ty, sig.self_is_mut));
                         }
-                        break;
-                    }
             }
+            trait_sigs_of.insert(*trait_sym, sigs.clone());
             sigs
         };
         // A5-P2-MVP-B: compute the receiver's leaf layout once per

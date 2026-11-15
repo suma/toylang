@@ -6748,6 +6748,54 @@ loop with an invariant is reasoned about by induction (it holds on
 entry, it is kept by an arbitrary iteration, and afterwards it holds
 with the condition false). See `design-docs/SMT.md`.
 
+### Proof hints on `assert`
+
+An `assert` may say how `toy verify` should prove it. The hint changes
+nothing at run time: every engine checks the `assert` as written.
+
+```rust
+fn masked(x: u64) -> u64 {
+    val y = x & 7u64
+    assert(y < 8u64, "masked") by bit_vector
+    y
+}
+
+fn monotone(x: u64, y: u64) -> u64
+    requires x <= y
+    requires y < 4294967296u64
+{
+    assert(x * x <= y * y, "squares keep order") by nonlinear_arith
+    y * y
+}
+
+fn after_five(x: u64) -> u64 {
+    assert(x >= 5u64, "at least five") by {
+        if x < 5u64 { panic("small") }
+    }
+    10u64 / (x - 4u64)
+}
+```
+
+- **`by bit_vector`** asks the goal over bit vectors only, skipping the
+  integer stage.
+- **`by nonlinear_arith`** asks it over the mathematical integers with
+  real multiplication (products of two unknowns are otherwise opaque
+  there). It counts only when no operation on the path wraps.
+- **`by { P }`** runs the block `P`, then checks the condition. For
+  `toy verify`, what `P` establishes proves the condition and nothing
+  after it: the rest of the function knows the condition, not `P`'s
+  facts, and any name `P` assigns is unknown afterwards. The goals
+  inside `P` are goals. `P` may not leave by `return`, `break` or
+  `continue` (a `break` / `continue` of a loop inside `P` is fine);
+  names it declares are not visible to the condition.
+- `by` is contextual: it is a keyword only right after `assert(..)` and
+  before `bit_vector`, `nonlinear_arith` or `{`.
+- The parser rewrites the condition `c` to a call of an identity
+  function of `core/std/testing.t` (`__proof_bit_vector(c)`,
+  `__proof_nonlinear_arith(c)`), and `assert(c, m) by { P }` to
+  `{ { P }  assert(__proof_assert_by(c), m) }`, so the backends see
+  ordinary calls and blocks. See `design-docs/VERIFY_PROOF_CONTROL.md`.
+
 ### Runtime gating
 
 The `INTERPRETER_CONTRACTS` environment variable selects which clauses

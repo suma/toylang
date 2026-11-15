@@ -330,3 +330,20 @@ pub fn __verify_any_bool() -> bool {
     val k = __verify_kind()
     if k == 0u64 { false } elif k == 1u64 { true } else { (v & 1u64) == 1u64 }
 }
+
+# VERIFY_PROOF_CONTROL §3 / §4: `assert(c, m) by bit_vector`,
+# `by nonlinear_arith` and `by { P }` wrap `c` in one of these. Each
+# returns `c`, so every engine checks the assert as written; `toy verify`
+# reads the name to know how to ask the goal.
+
+pub fn __proof_bit_vector(c: bool) -> bool {
+    c
+}
+
+pub fn __proof_nonlinear_arith(c: bool) -> bool {
+    c
+}
+
+pub fn __proof_assert_by(c: bool) -> bool {
+    c
+}

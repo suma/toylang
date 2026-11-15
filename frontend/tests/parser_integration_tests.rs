@@ -1378,3 +1378,53 @@ fn main() -> u64 {
         parse_and_type_check(src).unwrap();
     }
 }
+
+/// VERIFY_PROOF_CONTROL §3 / §4: `assert(..) by MODE` and `by { P }`.
+mod assert_by_tests {
+    use frontend::ParserWithInterner;
+
+    fn errors(src: &str) -> String {
+        let mut parser = ParserWithInterner::new(src);
+        let result = parser.parse_program();
+        format!("{:?} {:?}", result.err(), parser.errors)
+    }
+
+    #[test]
+    fn modes_and_proof_blocks_parse() {
+        let src = r#"
+fn f(x: u64) -> u64 {
+    assert(x & 1u64 <= 1u64, "a") by bit_vector
+    assert(x * x >= 0u64, "b") by nonlinear_arith
+    assert(x >= 0u64, "c") by {
+        var i = 0u64
+        while i < 3u64 {
+            if i == 1u64 { break }
+            i = i + 1u64
+        }
+    }
+    x
+}
+fn main() -> u64 { 0u64 }
+"#;
+        let text = errors(src);
+        assert_eq!(text, "None []", "{text}");
+    }
+
+    /// `by` is a keyword only before a mode or a block.
+    #[test]
+    fn by_stays_usable_as_a_name() {
+        let src = "fn main() -> u64 {\n    val by = 1u64\n    assert(by == 1u64, \"x\")\n    by\n}\n";
+        assert_eq!(errors(src), "None []");
+    }
+
+    #[test]
+    fn a_proof_block_cannot_jump_out() {
+        for jump in ["return 0u64", "break", "continue"] {
+            let src = format!(
+                "fn f(x: u64) -> u64 {{\n    while true {{\n        assert(x >= 0u64, \"c\") by {{\n            if x == 3u64 {{ {jump} }}\n        }}\n    }}\n    x\n}}\nfn main() -> u64 {{ 0u64 }}\n"
+            );
+            let text = errors(&src);
+            assert!(text.contains("cannot leave by `return`, `break` or `continue`"), "{jump}: {text}");
+        }
+    }
+}

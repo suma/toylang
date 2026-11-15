@@ -1180,10 +1180,15 @@ impl<'a> Engine<'a> {
                 let v = st.lookup(*name).cloned().unwrap_or(Sym::Unknown);
                 one(st, v)
             }
-            Expr::Block(stmts) => match self.quantifier(stmts) {
-                Some(q) => self.eval_quantifier(st, stmts, q),
-                None => self.eval_block(st, stmts),
-            },
+            Expr::Block(stmts) => {
+                if let Some((proof, check, cond)) = self.assert_by(stmts) {
+                    return self.eval_assert_by(st, proof, check, cond);
+                }
+                match self.quantifier(stmts) {
+                    Some(q) => self.eval_quantifier(st, stmts, q),
+                    None => self.eval_block(st, stmts),
+                }
+            }
             Expr::With(_, body) => self.eval(st, body),
             Expr::Binary(op, l, r) => self.eval_binary(st, e, op, *l, *r),
             Expr::Unary(op, inner) => {
@@ -1607,6 +1612,45 @@ impl<'a> Engine<'a> {
             s.scopes.pop();
         }
         acc
+    }
+
+    /// The block the parser makes of `assert(c, m) by { P }`
+    /// (VERIFY_PROOF_CONTROL §4): `{ { P }  assert(__proof_assert_by(c), m) }`.
+    /// `(P, the assert, c)`.
+    fn assert_by(&self, stmts: &[StmtRef]) -> Option<(ExprRef, ExprRef, ExprRef)> {
+        let [p, a] = stmts else { return None };
+        let Some(Stmt::Expression(proof)) = self.stmt(p) else { return None };
+        let Some(Stmt::Expression(check)) = self.stmt(a) else { return None };
+        let Some(Expr::BuiltinCall(BuiltinFunction::Assert, args)) = self.expr(check) else { return None };
+        let Some(Expr::Call(f, inner)) = args.first().and_then(|c| self.expr(c)) else { return None };
+        if self.name_of(*f) != frontend::ast::PROOF_ASSERT_BY {
+            return None;
+        }
+        let cond = match self.expr(inner) {
+            Some(Expr::ExprList(v)) if v.len() == 1 => v[0],
+            _ => *inner,
+        };
+        Some((*proof, *check, cond))
+    }
+
+    /// `assert(c, m) by { P }`: P runs from here (its goals are goals),
+    /// `c` is the goal after every way through P, and the rest of the
+    /// function goes on from the state before P -- with what P writes
+    /// unknown -- knowing `c` and nothing else of P.
+    fn eval_assert_by(&mut self, st: State, proof: ExprRef, check: ExprRef, cond: ExprRef) -> Vec<(State, Sym)> {
+        for (end, _) in self.eval(st.clone(), &proof) {
+            self.eval(end, &check);
+        }
+        let mut after = st;
+        let written = self.written_names(&[proof]);
+        self.havoc(&mut after, &written);
+        self.eval_quiet(after, &cond)
+            .into_iter()
+            .map(|(mut s, v)| {
+                s.assume_bool(&v, true);
+                (s, Sym::Unknown)
+            })
+            .collect()
     }
 
     /// The block the parser makes of `forall i in lo..hi { body }`

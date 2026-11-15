@@ -44,6 +44,8 @@ PostToolUse フック)。差し戻されたら、その行を直してから先�
    "a fact is missing" なら不変条件を強める。全入力についての性質は
    `verify "名前" { val x: u64 = any()  assume(..)  assert(..) }` に書く
    (`toy test` では乱数で 100 回、`toy verify` では全入力)
+   証明の手がかりは `assert(c, m) by nonlinear_arith` (積の性質) /
+   `by bit_vector` / `by { P }` (P の事実は `c` の証明にだけ使う)
 
 **`toy` はパッケージ単位で動く**: `main.t` か `src/` を持つディレクトリ
 (その中の `.t` ファイルを渡してもよい)。単独の `.t` だけを置いた場所では

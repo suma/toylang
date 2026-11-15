@@ -5,6 +5,7 @@ use crate::format_spec::FormatSpec;
 use crate::parser::core::Parser;
 use crate::parser::error::{ParserResult, ParserError};
 use string_interner::DefaultSymbol;
+use crate::type_checker::SourceLocation;
 
 use super::{
     parse_logical_expr, parse_block, parse_expr_list,
@@ -710,6 +711,9 @@ fn parse_primary_after_identifier(
                     }
                     _ => args,
                 };
+                if matches!(builtin_func, BuiltinFunction::Assert) && at_assert_by(parser) {
+                    return parse_assert_by(parser, args, location);
+                }
                 Ok(parser.ast_builder.builtin_call_expr(builtin_func, args, Some(location)))
             } else {
                 Ok(parser.ast_builder.call_expr(name, args, Some(location)))
@@ -1278,4 +1282,125 @@ fn parse_verify_builtin(parser: &mut Parser) -> ParserResult<ExprRef> {
     let reject = b.block_expr(vec![skip], Some(location));
     let accept = b.block_expr(vec![], Some(location));
     Ok(b.add_expr_with_location(Expr::IfElifElse(cond, accept, vec![], reject), Some(location)))
+}
+
+/// VERIFY_PROOF_CONTROL §3 / §4: `by` after an `assert(..)` -- contextual,
+/// so only when one of the modes or a block follows.
+fn at_assert_by(parser: &mut Parser) -> bool {
+    matches!(parser.peek(), Some(Kind::Identifier(s)) if s == "by")
+        && match parser.peek_n(1) {
+            Some(Kind::Identifier(m)) => m == "bit_vector" || m == "nonlinear_arith",
+            Some(Kind::BraceOpen) => true,
+            _ => false,
+        }
+}
+
+/// `assert(c, m) by bit_vector` / `by nonlinear_arith` wrap `c` in the
+/// `__proof_*` function of `core/std/testing.t` that returns it, so
+/// every engine runs a plain call and `toy verify` reads the mode.
+///
+/// `assert(c, m) by { P }` becomes `{ { P }  assert(__proof_assert_by(c), m) }`:
+/// P runs first, then `c` is checked, as written. `toy verify` proves
+/// `c` from P and keeps only `c` afterwards. P may not leave by
+/// `return` / `break` / `continue`.
+fn parse_assert_by(parser: &mut Parser, mut args: Vec<ExprRef>, location: SourceLocation) -> ParserResult<ExprRef> {
+    parser.next(); // `by`
+    let Some(cond) = args.first().copied() else {
+        return Err(ParserError::generic_error(location, "`assert(..) by ..` needs a condition".to_string()));
+    };
+    let marker = |parser: &mut Parser, name: &str| parser.string_interner.get_or_intern(name);
+    if let Some(Kind::Identifier(mode)) = parser.peek().cloned() {
+        parser.next();
+        let name = if mode == "bit_vector" { PROOF_BIT_VECTOR } else { PROOF_NONLINEAR_ARITH };
+        let f = marker(parser, name);
+        args[0] = parser.ast_builder.call_expr(f, vec![cond], Some(location));
+        return Ok(parser.ast_builder.builtin_call_expr(BuiltinFunction::Assert, args, Some(location)));
+    }
+    let block_location = parser.current_source_location();
+    let proof = parse_block(parser)?;
+    // Reported, not returned: the tree is well formed either way, and an
+    // `Err` from here can be undone by a caller that backtracks.
+    if let Some(at) = escaping_jump(parser, proof, 0, &[]) {
+        parser.report_recovered_error(ParserError::generic_error(
+            at.unwrap_or(block_location),
+            "the proof block of `assert(..) by { .. }` cannot leave by `return`, `break` or `continue`".to_string(),
+        ));
+    }
+    let f = marker(parser, PROOF_ASSERT_BY);
+    args[0] = parser.ast_builder.call_expr(f, vec![cond], Some(location));
+    let check = parser.ast_builder.builtin_call_expr(BuiltinFunction::Assert, args, Some(location));
+    let proof_stmt = parser.ast_builder.expression_stmt(proof, Some(block_location));
+    let check_stmt = parser.ast_builder.expression_stmt(check, Some(location));
+    Ok(parser.ast_builder.block_expr(vec![proof_stmt, check_stmt], Some(location)))
+}
+
+/// A `return`, or a `break` / `continue` aimed outside `e`, within `e`
+/// (closures excluded: their `return` is their own). `Some(location)`
+/// of the first one; `Some(None)` when it has no location.
+fn escaping_jump(
+    parser: &Parser,
+    e: ExprRef,
+    loops: usize,
+    labels: &[DefaultSymbol],
+) -> Option<Option<SourceLocation>> {
+    let expr = parser.ast_builder.get_expr_pool().get(&e)?;
+    let mut kids: Vec<ExprRef> = Vec::new();
+    match expr {
+        Expr::Block(stmts) => {
+            for s in &stmts {
+                if let Some(found) = escaping_jump_stmt(parser, s, loops, labels) {
+                    return Some(found);
+                }
+            }
+        }
+        Expr::IfElifElse(c, t, elifs, els) => {
+            kids.extend([c, t, els]);
+            for (a, b) in elifs {
+                kids.extend([a, b]);
+            }
+        }
+        Expr::Match(scrutinee, arms) => {
+            kids.push(scrutinee);
+            for arm in arms {
+                kids.extend(arm.guard);
+                kids.push(arm.body);
+            }
+        }
+        Expr::With(a, b) | Expr::Binary(_, a, b) | Expr::Assign(a, b) => kids.extend([a, b]),
+        Expr::Unary(_, a) => kids.push(a),
+        _ => {}
+    }
+    kids.into_iter().find_map(|k| escaping_jump(parser, k, loops, labels))
+}
+
+fn escaping_jump_stmt(
+    parser: &Parser,
+    s: &StmtRef,
+    loops: usize,
+    labels: &[DefaultSymbol],
+) -> Option<Option<SourceLocation>> {
+    let stmt = parser.ast_builder.get_stmt_pool().get(s)?;
+    let at = || parser.ast_builder.location_pool.get_stmt_location(s).copied();
+    let leaves = |label: &Option<DefaultSymbol>| match label {
+        None => loops == 0,
+        Some(l) => !labels.contains(l),
+    };
+    match stmt {
+        Stmt::Return(_) => Some(at()),
+        Stmt::Break(label) | Stmt::Continue(label) if leaves(&label) => Some(at()),
+        Stmt::Expression(e) | Stmt::Val(_, _, e) | Stmt::Var(_, _, Some(e)) => escaping_jump(parser, e, loops, labels),
+        Stmt::For(label, _, a, b, body) => {
+            let mut inner = labels.to_vec();
+            inner.extend(label);
+            escaping_jump(parser, a, loops, labels)
+                .or_else(|| escaping_jump(parser, b, loops, labels))
+                .or_else(|| escaping_jump(parser, body, loops + 1, &inner))
+        }
+        Stmt::While(label, head, body) => {
+            let mut inner = labels.to_vec();
+            inner.extend(label);
+            escaping_jump(parser, head, loops + 1, &inner).or_else(|| escaping_jump(parser, body, loops + 1, &inner))
+        }
+        _ => None,
+    }
 }

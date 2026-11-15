@@ -1335,3 +1335,55 @@ fn a_false_invariant_stops_every_lane_the_same_way() {
         assert!(stderr.contains(sentence), "AOT: {stderr}");
     }
 }
+
+/// VERIFY_PROOF_CONTROL §3 / §4: `assert(c, m) by MODE` and
+/// `assert(c, m) by { P }` run as written on every lane: the modes are
+/// plain calls returning `c`, and P runs before `c` is checked.
+#[test]
+fn assert_by_runs_its_proof_then_the_check_on_every_lane() {
+    let src = r#"
+        fn f(x: u64) -> u64 {
+            var seen = 0u64
+            assert((x & 7u64) < 8u64, "masked") by bit_vector
+            assert(x * x >= x, "square") by nonlinear_arith
+            assert(seen == 2u64, "proof ran") by {
+                seen = seen + 1u64
+                var i = 0u64
+                while i < 5u64 {
+                    if i == 1u64 { break }
+                    i = i + 1u64
+                }
+                seen = seen + i
+            }
+            x + seen
+        }
+        fn main() -> u64 {
+            println(f(5u64))
+            0u64
+        }
+    "#;
+    assert_stdout_consistent(src, "assert_by_lanes");
+}
+
+#[test]
+fn a_failing_assert_by_stops_every_lane_the_same_way() {
+    let src = r#"
+        fn f(x: u64) -> u64 {
+            assert(x < 3u64, "too big") by {
+                val y = x + 1u64
+                println(y)
+            }
+            x
+        }
+        fn main() -> u64 { f(7u64) }
+    "#;
+    let tree = tree_walker_error(src);
+    assert!(tree.contains("too big"), "tree-walker: {tree}");
+    let vm = interpreter_error(src);
+    assert!(vm.contains("too big"), "IR VM: {vm}");
+    if let Some((code, stdout, stderr)) = compiled_run_streams(src, "assert_by_fails") {
+        assert_ne!(code, 0, "AOT should stop");
+        assert!(stdout.contains('8'), "AOT ran the proof first: {stdout}");
+        assert!(stderr.contains("too big"), "AOT: {stderr}");
+    }
+}

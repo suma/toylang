@@ -649,3 +649,105 @@ fn widen(x: u32, y: u32) -> u64
     let widen = goal(&doc, "widen", "ensures");
     assert!(widen.iter().all(|g| g["status"] == "proved" && g["proved_by"] == "int"), "{widen:?}");
 }
+
+/// VERIFY_PROOF_CONTROL §3: `by bit_vector` skips the integer stage,
+/// `by nonlinear_arith` asks over the integers with real products. The
+/// monotone square is beyond the bit-vector query's budget.
+#[test]
+fn a_proof_mode_chooses_how_a_goal_is_asked() {
+    if !have_solver() {
+        return;
+    }
+    let src = format!(
+        "{}{MAIN}",
+        r#"
+fn masked(x: u64) -> u64 {
+    val y = x & 7u64
+    assert(y < 8u64, "masked") by bit_vector
+    y
+}
+
+fn square_by(x: u64, y: u64) -> u64
+    requires x <= y
+    requires y < 4294967296u64
+{
+    val p = x * x
+    val q = y * y
+    assert(p <= q, "monotone") by nonlinear_arith
+    q
+}
+
+fn square_plain(x: u64, y: u64) -> u64
+    requires x <= y
+    requires y < 4294967296u64
+{
+    val p = x * x
+    val q = y * y
+    assert(p <= q, "monotone")
+    q
+}
+"#
+    );
+    let pkg = package("proof_modes", &src);
+    let (doc, _) = verify(&pkg);
+    let masked = goal(&doc, "masked", "assert");
+    assert!(masked.iter().all(|g| g["proved_by"] == "bit_vector" && g["mode"] == "bit_vector"), "{masked:?}");
+    let by = goal(&doc, "square_by", "assert");
+    assert!(
+        by.iter().all(|g| g["status"] == "proved" && g["proved_by"] == "nonlinear_arith" && g["mode"] == "nonlinear_arith"),
+        "{by:?}"
+    );
+    let plain = goal(&doc, "square_plain", "assert");
+    assert!(plain.iter().all(|g| g["status"] == "unproved"), "{plain:?}");
+}
+
+/// VERIFY_PROOF_CONTROL §4: what the proof block of `assert(c, m) by { P }`
+/// establishes proves `c` and nothing after it; its own goals are goals.
+#[test]
+fn an_assert_by_keeps_only_its_condition() {
+    if !have_solver() {
+        return;
+    }
+    let src = format!(
+        "{}{MAIN}",
+        r#"
+fn hidden(x: u64) -> u64 {
+    assert(x >= 0u64, "trivial") by {
+        if x < 5u64 { panic("small") }
+    }
+    10u64 / (x - 4u64)
+}
+
+fn open_facts(x: u64) -> u64 {
+    if x < 5u64 { panic("small") }
+    assert(x >= 0u64, "trivial")
+    10u64 / (x - 4u64)
+}
+
+fn kept(x: u64) -> u64 {
+    assert(x >= 5u64, "at least five") by {
+        if x < 5u64 { panic("small") }
+    }
+    10u64 / (x - 4u64)
+}
+
+fn proof_goal(x: u64) -> u64 {
+    assert(x >= 0u64, "trivial") by {
+        val y = 10u64 - x
+        assert(y < 11u64, "in range")
+    }
+    x
+}
+"#
+    );
+    let pkg = package("assert_by", &src);
+    let (doc, _) = verify(&pkg);
+    let hidden = goal(&doc, "hidden", "underflow");
+    assert!(hidden.iter().all(|g| g["status"] == "unproved"), "P's facts must not reach past it: {hidden:?}");
+    let open = goal(&doc, "open_facts", "underflow");
+    assert!(open.iter().all(|g| g["status"] == "proved"), "{open:?}");
+    let kept = goal(&doc, "kept", "underflow");
+    assert!(kept.iter().all(|g| g["status"] == "proved"), "the condition is kept: {kept:?}");
+    let inner = goal(&doc, "proof_goal", "underflow");
+    assert!(inner.iter().all(|g| g["status"] == "refuted"), "a trap inside P is a goal: {inner:?}");
+}

@@ -809,15 +809,19 @@ impl EvaluationContext<'_> {
                 message: format!("Shift amount must be UInt64, got {:?}", rhs),
             }),
         };
-        // NUM-W: narrow widths are deliberately absent, unlike in
-        // `evaluate_bitwise_v` above. The *type checker* rejects
-        // `u8 << u8` and `u8 << u64` alike ("incompatible types u8
-        // and u64"), so a narrow left operand never reaches here;
-        // arms for it would be dead code claiming a capability the
-        // language does not have (todo: NUM-W-SHIFT).
+        // Every width shifts (NARROW-SHIFT), the amount modulo the width
+        // (`1u8 << 9u64` is 2), as the compiled lanes do. A narrow value
+        // shifts as its 64-bit extension and is cut back.
+        let by = |bits: u64| (shift_amount % bits) as u32;
         match lhs {
-            Value::UInt64(l) => Ok(Value::UInt64(apply_u64(*l, shift_amount as u32))),
-            Value::Int64(l) => Ok(Value::Int64(apply_i64(*l, shift_amount as u32))),
+            Value::UInt64(l) => Ok(Value::UInt64(apply_u64(*l, by(64)))),
+            Value::Int64(l) => Ok(Value::Int64(apply_i64(*l, by(64)))),
+            Value::UInt32(l) => Ok(Value::UInt32(apply_u64(*l as u64, by(32)) as u32)),
+            Value::Int32(l) => Ok(Value::Int32(apply_i64(*l as i64, by(32)) as i32)),
+            Value::UInt16(l) => Ok(Value::UInt16(apply_u64(*l as u64, by(16)) as u16)),
+            Value::Int16(l) => Ok(Value::Int16(apply_i64(*l as i64, by(16)) as i16)),
+            Value::UInt8(l) => Ok(Value::UInt8(apply_u64(*l as u64, by(8)) as u8)),
+            Value::Int8(l) => Ok(Value::Int8(apply_i64(*l as i64, by(8)) as i8)),
             _ => Err(InterpreterError::TypeError {
                 expected: TypeDecl::UInt64,
                 found: lhs.get_type(),

@@ -565,3 +565,34 @@ fn every_scalar_width_is_a_tuple_type_argument_and_a_dyn_leaf() {
     "#;
     assert_renders(src, "scalar_tuple_type_args", "1 9 1.5 -2 s 9.0\n");
 }
+
+/// NARROW-SHIFT: every width shifts by a `u64` amount, taken modulo the
+/// width (`1u8 << 9u64` is 2, as `1u64 << 65u64` is 2); a signed right
+/// shift keeps the sign.
+#[test]
+fn every_width_shifts_by_the_amount_modulo_its_width() {
+    let src = r#"
+        fn main() -> u64 {
+            var a: u8 = 200u8
+            a = a >> 1u64
+            println(a)
+            println(200u8 << 1u64)
+            println(-100i8 >> 2u64)
+            println(100i8 << 1u64)
+            println(65535u16 << 4u64)
+            println(-32768i16 >> 15u64)
+            println(4000000000u32 >> 3u64)
+            println(-7i32 >> 1u64)
+            println(1u32 << 31u64)
+            val n: u64 = 9u64
+            println(1u8 << n)
+            println(255u8 >> n)
+            println(-1i8 >> n)
+            println(1i32 << 33u64)
+            val m: u64 = 65u64
+            println(1u64 << m)
+            0u64
+        }
+    "#;
+    assert_stdout_consistent(src, "narrow_shifts");
+}

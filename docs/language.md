@@ -1415,7 +1415,7 @@ Listed lowest precedence first:
 | `==` `!=` `<` `<=` `>` `>=` | Comparison; result is `bool`. `str` compares **content**, not identity — `"h".concat("i") == "hi"` is true |
 | `??` | Null-coalesce; see [`??` operator](#-operator-null-coalesce) |
 | `\|` `^` `&` | Bitwise (integer) |
-| `<<` `>>` | Shift; rhs must be `u64` |
+| `<<` `>>` | Shift; rhs must be `u64`. Every integer width shifts, by the amount **modulo the width** (`1u8 << 9u64` is `2`, as `1u64 << 65u64` is `2`); `>>` keeps the sign of a signed value |
 | `..` | Range expression `start..end` (half-open) |
 | `+` `-` | Add / subtract. **Not** string concatenation: `str + str` is a type error (E0002) — neither `str` nor `String` provides an `add` overload; use `a.concat(b)` |
 | `*` `/` `%` | Multiply / divide / remainder |

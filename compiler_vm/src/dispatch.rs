@@ -965,9 +965,12 @@ fn eval_binop_raw(op: BinOp, lhs: RawSlot, rhs: RawSlot, ty: Type) -> RawSlot {
         BitAnd => RawSlot::from_u64(unsafe { lhs.u64 & rhs.u64 }),
         BitOr => RawSlot::from_u64(unsafe { lhs.u64 | rhs.u64 }),
         BitXor => RawSlot::from_u64(unsafe { lhs.u64 ^ rhs.u64 }),
-        Shl => RawSlot::from_u64(unsafe { lhs.u64.wrapping_shl(rhs.u64 as u32) }),
-        Shr if unsigned => RawSlot::from_u64(unsafe { lhs.u64.wrapping_shr(rhs.u64 as u32) }),
-        Shr => RawSlot::from_i64(unsafe { lhs.i64.wrapping_shr(rhs.u64 as u32) }),
+        // The amount is taken modulo the width (`1u8 << 9u64` is 2), as
+        // the compiled lanes' shifts do; a narrow value sits extended to
+        // 64 bits, so the 64-bit shift of it is the narrow one.
+        Shl => RawSlot::from_u64(unsafe { lhs.u64.wrapping_shl(shift_amount(rhs, ty)) }),
+        Shr if unsigned => RawSlot::from_u64(unsafe { lhs.u64.wrapping_shr(shift_amount(rhs, ty)) }),
+        Shr => RawSlot::from_i64(unsafe { lhs.i64.wrapping_shr(shift_amount(rhs, ty)) }),
         Min if is_f64 => RawSlot::from_f64(unsafe { lhs.f64.min(rhs.f64) }),
         Max if is_f64 => RawSlot::from_f64(unsafe { lhs.f64.max(rhs.f64) }),
         Min if is_f32 => RawSlot::from_f32(lhs.read_f32().min(rhs.read_f32())),
@@ -1015,6 +1018,12 @@ fn eval_unaryop_raw(op: UnaryOp, operand: RawSlot, ty: Type) -> RawSlot {
 
 /// Integer type descriptor: `(bit_width, is_signed)`. `None` for
 /// non-integer types (handled separately or passed through).
+/// A shift's amount modulo the width of the value shifted.
+fn shift_amount(rhs: RawSlot, ty: Type) -> u32 {
+    let bits = int_desc(ty).map_or(64, |(b, _)| b as u64);
+    (unsafe { rhs.u64 } % bits) as u32
+}
+
 fn int_desc(ty: Type) -> Option<(u32, bool)> {
     match ty {
         Type::I8 => Some((8, true)),

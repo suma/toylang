@@ -895,10 +895,20 @@ impl<'a> TypeCheckerVisitor<'a> {
                 rhs,
             ));
         }
-        if *l == TypeDecl::UInt64 {
-            Ok(TypeDecl::UInt64)
-        } else if *l == TypeDecl::Int64 {
-            Ok(TypeDecl::Int64)
+        // Every integer width shifts (NARROW-SHIFT); the amount is a
+        // `u64` whatever the width, as `docs/language.md` says.
+        if matches!(
+            l,
+            TypeDecl::UInt64
+                | TypeDecl::Int64
+                | TypeDecl::UInt32
+                | TypeDecl::Int32
+                | TypeDecl::UInt16
+                | TypeDecl::Int16
+                | TypeDecl::UInt8
+                | TypeDecl::Int8
+        ) {
+            Ok(l.clone())
         } else {
             Err(self.error_with_location(
                 TypeCheckError::type_mismatch_operation("shift", l.clone(), TypeDecl::UInt64),

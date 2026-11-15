@@ -11,6 +11,10 @@
 > [`FEATURE_NOTES.md`](FEATURE_NOTES.md) を参照。
 > ここを段落で埋めると、常時読まれるファイルが changelog になる。
 
+### 2026-11-15
+
+- **NARROW-SHIFT — 全ての整数幅をシフトでき、量は幅で割った余り (IR VM と tree-walker を cranelift に揃えた)。90099cfd から移植**
+
 ### 2026-10-17
 
 - **SMT-TRAP-REPORT — `toy verify` が、関数を trap させる入力 (符号なし減算・0 除算・`MIN / -1`・配列添字) を z3 で探し、tree-walker で再実行して確かめたものだけを E0051 (警告) で報告する。[`SMT.md`](SMT.md) §11**
@@ -822,21 +826,6 @@
   シグネチャを読まないと分からないので、型検査器に同じ検査を置くと
   近似の二重実装になる。「インタプリタで動いた形が AOT で落ちる」形の
   1 つ ([`CONCURRENCY.md`](CONCURRENCY.md) の A2-b-2 節)。
-
-- **NUM-W-SHIFT: narrow int の `<<` / `>>` が型検査で拒否される** ★★ —
-  `u8 << u8` も `u8 << u64` も拒否される (2026-10-12 に再確認、`x >> 3u8` は
-  「incompatible types u64 and u8」)。
-  `&` / `|` / `^` は全幅で動く (2026-09-01 に tree-walker 側を修正) ので
-  shift だけが取り残されている。2026-09-01 に NET N3 のテストで踏んだ。
-  **拒んでいるのは lhs の幅**で、`u32` でも同じ (`x >> 3u32` は
-  「u64 and u32」、`x >> 3u64` は「u32 and u64」)。`docs/language.md:1249`
-  の「rhs must be `u64`」は片方しか書いていない。`Bits` が
-  `rotate_left` / `rotate_right` を全 8 幅に提供しているのと非対称。
-  2026-09-04 に STDLIB-CRYPTO で再度踏んで ★ を上げた: 回避の
-  `((x as u64) >> n) as u32` は**32 以上の shift が trap せず 0 になる**
-  という別の意味論を持ち込むので、`core/std/crypto/sha256.t` の
-  `shr32` / `shl32` は `requires n < 32u64` でそこを埋めている
-  ([`STDLIB_CRYPTO.md`](STDLIB_CRYPTO.md) 実測 1)。
 
 - **TREE-WALKER-DYNAMIC-GENERIC-SCOPE — 呼び出し先が呼び出し元の型引数を
   見る** — tree-walker の `merged_generic_scope` は**実行中の全呼び出し**の

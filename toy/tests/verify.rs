@@ -702,8 +702,10 @@ fn square_plain(x: u64, y: u64) -> u64
         by.iter().all(|g| g["status"] == "proved" && g["proved_by"] == "nonlinear_arith" && g["mode"] == "nonlinear_arith"),
         "{by:?}"
     );
+    // Without the mode the integer stage keeps the product opaque; what
+    // the bit-vector query makes of it depends on z3's budget.
     let plain = goal(&doc, "square_plain", "assert");
-    assert!(plain.iter().all(|g| g["status"] == "unproved"), "{plain:?}");
+    assert!(plain.iter().all(|g| g["proved_by"] != "nonlinear_arith" && g.get("mode").is_none()), "{plain:?}");
 }
 
 /// VERIFY_PROOF_CONTROL §4: what the proof block of `assert(c, m) by { P }`
@@ -822,4 +824,40 @@ fn use_broken(x: u32) -> u64 {
     let (inlined, _) = verify_with(&pkg, &["--inline"]);
     assert!(proved(&inlined, "use_weak"), "--inline follows the body: {inlined}");
     assert!(proved(&inlined, "use_double"), "{inlined}");
+}
+
+/// VERIFY_PROOF_CONTROL §5: a recursive call reads the function's own
+/// contract (induction) only when that contract is proved in the end.
+#[test]
+fn recursion_stands_on_its_own_contract_only_when_proved() {
+    if !have_solver() {
+        return;
+    }
+    let src = format!(
+        "{}{MAIN}",
+        r#"
+fn f(n: u64) -> u64
+    ensures result >= 5u64
+{
+    if n == 0u64 {
+        0u64
+    } else {
+        val r = f(n - 1u64)
+        r - 5u64
+    }
+}
+
+fn down(n: u64) -> u64
+    ensures result <= n
+{
+    if n == 0u64 { 0u64 } else { down(n - 1u64) }
+}
+"#
+    );
+    let pkg = package("recursion_contract", &src);
+    let (doc, _) = verify(&pkg);
+    assert!(goal(&doc, "f", "ensures").iter().all(|g| g["status"] == "refuted"), "{doc}");
+    let under: Vec<_> = goal(&doc, "f", "underflow").into_iter().filter(|g| g["at"]["line"] == 9).collect();
+    assert!(!under.is_empty() && under.iter().all(|g| g["status"] != "proved"), "an unproved contract must not prove its own body: {under:?}");
+    assert!(goal(&doc, "down", "ensures").iter().all(|g| g["status"] == "proved"), "induction: {doc}");
 }

@@ -314,18 +314,22 @@ pub fn verify_program(
                     engine.current = Some(Rc::as_ptr(function));
                 }
                 engine.explore(function);
-                let outcome = engine.query(&mut solver, &shared, function, name)?;
+                let mut outcome = engine.query(&mut solver, &shared, function, name)?;
+                // Induction holds only if the contract it assumed for the
+                // recursive calls is proved in the end; otherwise the
+                // result is thrown away and the calls are not read from
+                // it.
+                if engine.used_own_contract && !ensures_all_proved(&outcome.status) {
+                    let mut again = Engine::new(program, interner, &fn_returns, &callees, &qualified);
+                    again.contracts = contracts.clone();
+                    again.explore(function);
+                    outcome = again.query(&mut solver, &shared, function, name)?;
+                }
                 (outcome.status, outcome.findings)
             }
         };
-        if let FunctionStatus::Analyzed { goals, truncated: false, .. } = &status {
-            let ensures_proved = goals
-                .iter()
-                .filter(|g| matches!(g.kind, GoalKind::Ensures(_)))
-                .all(|g| g.status == GoalStatus::Proved);
-            if ensures_proved && contract_callable(function) {
-                contracts.insert(Rc::as_ptr(function));
-            }
+        if ensures_all_proved(&status) && contract_callable(function) {
+            contracts.insert(Rc::as_ptr(function));
         }
         results.insert(i, (FunctionResult { function: name.clone(), status }, found));
     }
@@ -338,6 +342,17 @@ pub fn verify_program(
         }
     }
     Ok(VerifyReport { solver: solver_version, functions, findings })
+}
+
+/// Whether the analysis proved every `ensures` goal, on every path.
+fn ensures_all_proved(status: &FunctionStatus) -> bool {
+    match status {
+        FunctionStatus::Analyzed { goals, truncated: false, .. } => goals
+            .iter()
+            .filter(|g| matches!(g.kind, GoalKind::Ensures(_)))
+            .all(|g| g.status == GoalStatus::Proved),
+        _ => false,
+    }
 }
 
 /// Whether a call of `f` can be read from its contract: it has an
@@ -665,6 +680,9 @@ struct Engine<'a> {
     current: Option<*const Function>,
     /// A call on the way was read from a contract.
     used_contract: bool,
+    /// A call of the function itself was read from its own contract:
+    /// the result stands only if that contract is then proved.
+    used_own_contract: bool,
 }
 
 impl<'a> Engine<'a> {
@@ -699,6 +717,7 @@ impl<'a> Engine<'a> {
             contracts: HashSet::default(),
             current: None,
             used_contract: false,
+            used_own_contract: false,
         }
     }
 
@@ -1637,11 +1656,19 @@ impl<'a> Engine<'a> {
         (self.contracts.contains(&ptr) || mine).then_some(f)
     }
 
+    /// Record which contract a call was read from.
+    fn note_contract(&mut self, f: &Rc<Function>) {
+        self.used_contract = true;
+        if self.current == Some(Rc::as_ptr(f)) && !self.contracts.contains(&Rc::as_ptr(f)) {
+            self.used_own_contract = true;
+        }
+    }
+
     /// A call of `f` read from its contract (VERIFY_PROOF_CONTROL §5):
     /// its `requires` is a goal here, the result is a new value, and
     /// its `ensures` -- over the arguments and that value -- is assumed.
     fn contract_call(&mut self, st: State, site: ExprRef, f: &Rc<Function>, args: Vec<Sym>) -> Vec<(State, Sym)> {
-        self.used_contract = true;
+        self.note_contract(f);
         let mut cs = st;
         let caller_scopes = std::mem::replace(&mut cs.scopes, vec![HashMap::default()]);
         for ((name, ty), value) in f.parameter.iter().zip(args) {

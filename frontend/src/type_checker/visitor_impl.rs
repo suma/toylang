@@ -741,6 +741,22 @@ impl<'a> ExprVisitor for TypeCheckerVisitor<'a> {
         // Find matching function signature from pre-built table
         let signature = self.builtin_function_signatures.iter().find(|sig| sig.func == *func).cloned();
 
+        // The arguments are checked too. They used to be skipped on this
+        // path: `assert(1u64 + true, "x")` passed, an argument was never
+        // rewritten (`?`, `Display`, char-literal narrowing), and nothing
+        // recorded its type -- which `toy verify` and the effect table
+        // read (SMT §24).
+        for (i, arg) in args.iter().enumerate() {
+            let ty = self.visit_expr(arg)?;
+            let condition = matches!(func, BuiltinFunction::Assert | BuiltinFunction::LoopInvariant) && i == 0;
+            if condition && ty != TypeDecl::Bool && !matches!(ty, TypeDecl::Unknown) {
+                let what = if matches!(func, BuiltinFunction::Assert) { "assert" } else { "invariant" };
+                let err = TypeCheckError::type_mismatch(TypeDecl::Bool, ty)
+                    .with_context(&format!("the condition of `{what}`"));
+                return Err(self.error_with_location(err, arg));
+            }
+        }
+
         if let Some(sig) = signature {
             Ok(sig.return_type.clone())
         } else {

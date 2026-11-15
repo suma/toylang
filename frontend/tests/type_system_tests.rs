@@ -399,3 +399,21 @@ mod error_cases {
 //
 //     assert!(parse_and_check(source).is_ok());
 // }
+
+/// The arguments of `assert`, `panic` and the other builtins with a flat
+/// signature are type-checked. They used to be skipped: a wrong type
+/// passed, and nothing recorded the arguments' types (SMT §24).
+mod builtin_argument_tests {
+    use crate::common::type_check_functions;
+
+    #[test]
+    fn an_assert_condition_must_be_bool_and_is_checked() {
+        let err = type_check_functions("fn main() -> u64 {\n    assert(5u64, \"x\")\n    0u64\n}\n").unwrap_err();
+        assert!(err.contains("condition of `assert`"), "{err}");
+        let err = type_check_functions("fn main() -> u64 {\n    assert(1u64 + true, \"x\")\n    0u64\n}\n").unwrap_err();
+        assert!(err.contains("bool"), "{err}");
+        let err = type_check_functions("fn main() -> u64 {\n    panic(1u64 + true)\n}\n").unwrap_err();
+        assert!(err.contains("bool"), "{err}");
+        assert!(type_check_functions("fn main() -> u64 {\n    assert(1u64 < 2u64, \"x\")\n    0u64\n}\n").is_ok());
+    }
+}
